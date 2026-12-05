@@ -1,7 +1,7 @@
 # Real Flooding
 
-**Beta.** Rooms keep flooding instead of stopping at a few percent, so holed and open vehicles sink, probably much
-faster than you're used to.
+**Beta.** Rooms keep flooding instead of stopping at a few percent, so vehicles with an open hatch or a hole below the
+waterline now flood and sink.
 
 An SWML mod (Stormworks Mod Loader) for Stormworks.
 
@@ -17,14 +17,18 @@ opening 2 m down). With this mod the air gets out through the opening the water 
   top edge stays trapped, so a room with a low opening keeps an air pocket and a room with a hatch in its ceiling fills.
 - Between two rooms the air moves into the other room, so flooding spreads through open doors.
 - It works on open doors and hatches and on holes from hull damage.
-- A door whose sill is above the water doesn't let the sea in.
+- A door whose sill is above the water doesn't let the sea in. When a wave tops the sill, only the part of the opening
+  the water covers lets it in.
+- The water height in a room comes from the room's real shape. The game's own number treats every room as a box, which
+  in a hull-shaped room made the flooding stop short of the opening's top.
+- Water comes in at about the rate a real opening of that size would give.
 
 ## Beta: what to expect
 
-- Vehicles that used to float with an open hatch or a hole below the waterline now flood and sink. That's the point,
-  but it can be sudden.
+- Vehicles that used to float with an open hatch or a hole below the waterline now flood and sink. That's the point.
 - Tested in single player with doors and hatches. Holes from hull damage and multiplayer are untested.
-- If it's too fast, lower `speed` or raise `min_fill_seconds` in the settings.
+- Once a vehicle has sunk, a little water can pass back and forth between two flooded rooms without changing either.
+- Too slow or too fast? Change `speed` in the settings (10 is roughly how fast versions before 0.3.0 flooded).
 
 ## Install
 
@@ -39,6 +43,7 @@ saves.
 `settings.default.ini`, section `[flooding]`:
 
 - `speed`: scales how fast water and air swap, 0.01 to 100, default 1 (about what a real opening of that size does).
+  Before 0.3.0 the same setting ran 10 times faster.
 - `min_fill_seconds`: one opening never fills a room faster than this, default 5.
 - `doors`: 1 = act on open doors and hatches.
 - `hull_holes`: 1 = act on holes from hull damage.

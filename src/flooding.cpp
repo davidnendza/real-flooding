@@ -27,7 +27,10 @@
 // same swap is applied to every open door: door +0x48 / +0x50 are the two rooms (null = outside), +0x58 the
 // component (open flag +0x7a, size in voxels +0x54 / +0x58, linked door +0x70 when +0x79 is set), +0x70.. four
 // corner points in the frame of the matrix at body+0x10c0. The game takes door bottom / top as the lowest / highest
-// corner -/+ 0.125 m; the swap uses the opening's real sill and lintel instead (see doors()).
+// corner -/+ 0.125 m; the swap uses a sill 0.125 m above the lowest corner (see doors()).
+//
+// Water level: the game's number for a room treats it as a box. The swap uses the room's real shape instead, from the
+// body's voxel -> room map (Shape below), so it stops when the water really is at the opening's top edge.
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
@@ -39,7 +42,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 constexpr uint32_t kMadeOnBuild = 0x6b0b0b98;
@@ -58,6 +65,12 @@ constexpr uintptr_t kCap = 0x08, kAmounts = 0x0c, kTotal = 0x40;
 constexpr int kTypes = 13, kSeaWater = 6;
 constexpr uint32_t kGasMask = (1u << 3) | (1u << 4) | (1u << 7) | (1u << 10) | (1u << 11) | (1u << 12);
 constexpr float kVoxel = 0.25f;
+// The body's voxel -> room map (read by the game at 0x491306): eight octrees, one per sign octant, 256 voxels wide,
+// root slots at body+0xfa0. A node is 8 child pointers (+8 for the upper half in x, +0x10 in y, +0x20 in z); at
+// size 1 it holds a pointer to the room's index. Voxel (i, j, k) has its centre at (i, j, k) x 0.25 m in the frame of
+// the matrix at body+0x10c0.
+constexpr uintptr_t kBodyVoxelRoots = 0x738 + 0x868;
+constexpr int kTreeSize = 256;
 
 // Bytes we rely on, inside the functions (not their entries: other mods hook those). Physics Fixes 0.29 ("breach
 // flow") rewrites 0x49f4d1 and 0x49f8b0 in the transfer function and redirects its calls (0x49fa34, 0x49fb51,
@@ -96,6 +109,14 @@ const Check kChecks[] = {
     {0x48e7a5, 7, {0x48, 0x8d, 0x8e, 0xc0, 0x07, 0x00, 0x00}},
     {0x2f75a4, 4, {0x80, 0x79, 0x18, 0x00}},
 };
+// The voxel -> room map; if these differ the mod falls back to the game's own (box) water level.
+const Check kMapChecks[] = {
+    {0x491364, 8, {0xc7, 0x44, 0x24, 0x20, 0x00, 0x01, 0x00, 0x00}},                          // tree size 256
+    {0x4913b1, 16, {0x48, 0x8d, 0x8b, 0x60, 0x08, 0x00, 0x00, 0x89, 0x54, 0x24, 0x38, 0x48, 0x8d, 0x54, 0x24, 0x40}},
+    {0x4913d2, 8, {0x8b, 0x00, 0x3b, 0x83, 0x58, 0x08, 0x00, 0x00}},                          // leaf -> room index
+    {0x8e15ad, 9, {0x4d, 0x8b, 0x20, 0x4c, 0x8b, 0xea, 0x4d, 0x85, 0xe4}},                    // the tree walk
+    {0x8e1633, 5, {0xb8, 0x20, 0x00, 0x00, 0x00}},
+};
 // Constants of the game's pressure formulas, by address.
 struct FloatCheck { uintptr_t rva; float v; };
 const FloatCheck kFloats[] = {{0xbb4a88, 8.f}, {0xbb4be8, 60.f}, {0xbb413c, 0.5f}, {0xbb403c, 0.25f},
@@ -115,6 +136,7 @@ float g_min_fill_s = 5.f;   // one opening never fills a room faster than this
 bool g_debug = false;
 
 bool g_doors = true, g_breaches = true;
+bool g_shapes = false;      // the voxel -> room map checks passed: use each room's real shape for its water level
 
 std::atomic<uint32_t> g_swaps{0}, g_faults{0}, g_logged{0}, g_door_looks{0};
 
@@ -162,12 +184,151 @@ float pressure(const Fluid& f) {
     return 7.5f * (f.gas * squeeze + (a > b ? a : b));
 }
 
-struct Side {
-    uintptr_t contents;  // 0 = outside
-    Fluid f;
-    float low, high, level, p;
-    bool wet;            // has water standing at `level` that can come through
+// A room's shape: its voxels, and how much of the room lies below each height for the body's current tilt.
+// The game's own water level treats every room as a box (lowest + height x fill). In a room that isn't one (a hull,
+// a room with a trunk going up) that number runs ahead of or behind the water, so the swap would stop early or late.
+struct Shape {
+    uintptr_t body = 0;
+    uint32_t index = 0;
+    int32_t box[6] = {};
+    float cap = 0.f;
+    std::vector<int16_t> vox;        // x, y, z per voxel
+    // profile for the tilt it was last built for
+    double up[3] = {2, 2, 2};
+    float base = 0.f;                // height of bin 0's lower edge, relative to the matrix origin
+    std::vector<float> below;        // litres below the upper edge of each bin
 };
+constexpr float kBin = 0.025f;
+constexpr int kSpread = 10;          // a voxel is kSpread bins tall
+
+std::mutex g_shapes_lock;
+std::unordered_map<uintptr_t, std::shared_ptr<Shape>> g_shape_of;  // by compartment
+
+void walk(uintptr_t slot, int ox, int oy, int oz, int size, const int32_t* box, uint32_t index,
+          std::vector<int16_t>& out) {
+    (void)box;  // the room's box isn't used to prune: it may not be in the map's voxel numbering
+    const uintptr_t node = *reinterpret_cast<const uintptr_t*>(slot);
+    if (!node || out.size() > 3u * 400000u) return;
+    if (size == 1) {
+        const uint32_t* leaf = *reinterpret_cast<const uint32_t* const*>(node);
+        if (leaf && *leaf == index) {
+            out.push_back(int16_t(ox)), out.push_back(int16_t(oy)), out.push_back(int16_t(oz));
+        }
+        return;
+    }
+    const int half = size / 2;
+    for (int c = 0; c < 8; ++c)
+        walk(node + ((c & 1) ? 8 : 0) + ((c & 2) ? 0x10 : 0) + ((c & 4) ? 0x20 : 0), ox + ((c & 1) ? half : 0),
+             oy + ((c & 2) ? half : 0), oz + ((c & 4) ? half : 0), half, box, index, out);
+}
+
+// The room's shape with its profile for the body's tilt now, or null (then the box level is used).
+std::shared_ptr<Shape> shape_of(uintptr_t body, uintptr_t comp, float cap) {
+    if (!g_shapes) return nullptr;
+    const int32_t* box = reinterpret_cast<const int32_t*>(comp);
+    std::shared_ptr<Shape> sh;
+    {
+        std::lock_guard<std::mutex> lock(g_shapes_lock);
+        auto it = g_shape_of.find(comp);
+        if (it != g_shape_of.end()) sh = it->second;
+    }
+    if (!sh || sh->body != body || sh->cap != cap || memcmp(sh->box, box, sizeof sh->box) != 0) {
+        Ring comps;
+        if (!read_ring(body + kBodyComps, comps, 65536)) return nullptr;
+        uint32_t index = comps.count;
+        for (uint32_t i = 0; i < comps.count; ++i)
+            if (ring_at(comps, i) == comp) { index = i; break; }
+        if (index == comps.count) return nullptr;
+        auto made = std::make_shared<Shape>();
+        made->body = body, made->index = index, made->cap = cap;
+        memcpy(made->box, box, sizeof made->box);
+        for (int o = 0; o < 8; ++o)
+            walk(body + kBodyVoxelRoots + 8 * o, (o & 1) ? 0 : -kTreeSize, (o & 2) ? 0 : -kTreeSize,
+                 (o & 4) ? 0 : -kTreeSize, kTreeSize, box, index, made->vox);
+        // The voxels must roughly account for the room's capacity, or the map isn't what we think. The game's
+        // capacity is 1.5625 per voxel (a tenth of a voxel's 15.625 litres), seen live: 3115 voxels, capacity 4861.
+        const float litres = float(made->vox.size() / 3) * 1.5625f;
+        if (litres < cap * 0.5f || litres > cap * 2.f) made->vox.clear();
+        sh = made;
+        std::lock_guard<std::mutex> lock(g_shapes_lock);
+        if (g_shape_of.size() > 2000) g_shape_of.clear();
+        g_shape_of[comp] = sh;
+    }
+    const size_t n = sh->vox.size() / 3;
+    if (!n) return nullptr;
+
+    // A body is handled by one thread at a time, so its rooms' profiles are only ever rebuilt by that thread.
+    const double* m = reinterpret_cast<const double*>(body + kBodyDoorMatrix);
+    const double up[3] = {m[1], m[5], m[9]};
+    const double d = fabs(up[0] - sh->up[0]) + fabs(up[1] - sh->up[1]) + fabs(up[2] - sh->up[2]);
+    if (d > 0.004 || sh->below.empty()) {
+        const double q = double(kVoxel);
+        double lo = 1e300, hi = -1e300;
+        const int16_t* v = sh->vox.data();
+        for (size_t i = 0; i < n; ++i) {
+            const double y = (up[0] * v[3 * i] + up[1] * v[3 * i + 1] + up[2] * v[3 * i + 2]) * q;
+            if (y < lo) lo = y;
+            if (y > hi) hi = y;
+        }
+        if (!(hi - lo < 300.0)) return nullptr;
+        sh->base = float(lo) - 0.5f * kVoxel;
+        const size_t bins = size_t((hi - lo) / kBin) + kSpread + 2;
+        sh->below.assign(bins, 0.f);
+        const float each = sh->cap / float(n) / float(kSpread);
+        for (size_t i = 0; i < n; ++i) {
+            const double y = (up[0] * v[3 * i] + up[1] * v[3 * i + 1] + up[2] * v[3 * i + 2]) * q;
+            size_t b = size_t((y - lo) / kBin);
+            for (int k = 0; k < kSpread && b + k < bins; ++k) sh->below[b + k] += each;
+        }
+        float sum = 0.f;
+        for (float& x : sh->below) { sum += x; x = sum; }
+        sh->up[0] = up[0], sh->up[1] = up[1], sh->up[2] = up[2];
+    }
+    return sh;
+}
+
+struct Side {
+    uintptr_t contents = 0;  // 0 = outside
+    Fluid f{};
+    float low = 0.f, high = 0.f, level = 0.f, p = 0.f;
+    float box_level = 0.f;   // the game's own level for the room
+    float origin = 0.f;      // world height of the body matrix origin
+    bool wet = false;        // has water standing at `level` that can come through
+    std::shared_ptr<Shape> shape;
+};
+// World height of the water surface when the room holds `litres` of liquid.
+float level_of(const Side& e, float litres) {
+    if (!e.shape) {
+        float fill = litres / e.f.cap;
+        if (fill > 1.f) fill = 1.f;
+        return e.low + (e.high - e.low) * fill;
+    }
+    const std::vector<float>& b = e.shape->below;
+    size_t lo = 0, hi = b.size() - 1;
+    if (litres >= b[hi]) return e.origin + e.shape->base + float(hi + 1) * kBin;
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (b[mid] < litres) lo = mid + 1; else hi = mid;
+    }
+    const float under = lo ? b[lo - 1] : 0.f, in_bin = b[lo] - under;
+    const float part = in_bin > 1e-6f ? (litres - under) / in_bin : 0.f;
+    return e.origin + e.shape->base + (float(lo) + part) * kBin;
+}
+// Litres of the room that lie below world height `y`.
+float litres_below(const Side& e, float y) {
+    if (!e.shape) {
+        float fill = (y - e.low) / (e.high - e.low);
+        fill = fill < 0.f ? 0.f : fill > 1.f ? 1.f : fill;
+        return fill * e.f.cap;
+    }
+    const std::vector<float>& b = e.shape->below;
+    const float x = (y - e.origin - e.shape->base) / kBin;
+    if (x <= 0.f) return 0.f;
+    const size_t i = size_t(x);
+    if (i >= b.size()) return b.back();
+    const float under = i ? b[i - 1] : 0.f;
+    return under + (b[i] - under) * (x - float(i));
+}
 constexpr int kMaxSides = 8;
 
 const char* g_kind = "hole";  // what the swap being logged goes through; only read for the debug log
@@ -198,16 +359,26 @@ void swap(uintptr_t body, const float* dims, float bottom, float top, Side& c, S
     if (!(space > 9.f) || !(c.f.gas > 0.f)) return;
 
     // Two-way flow through one opening: about a third of a clean one-way orifice flow.
-    const float area = dims[1] * dims[2] < 16.f ? dims[1] * dims[2] : 16.f;  // the two largest sides, m2
+    float area = dims[1] * dims[2] < 16.f ? dims[1] * dims[2] : 16.f;  // the two largest sides, m2
+    // Only the part of the opening the outside water covers lets it in: a wave crest a hand above a door sill is a
+    // thin sheet over the sill, not the whole doorway.
+    const float tall = top - bottom;
+    if (tall > 0.05f) {
+        float covered = (o.level - bottom) / tall;
+        covered = covered < 0.f ? 0.f : covered > 1.f ? 1.f : covered;
+        area *= covered;
+    }
     const float h = head < 10.f ? head : 10.f;
-    float v = g_speed * 0.3f * area * sqrtf(2.f * 9.81f * h) * 1000.f / 60.f;  // litres this tick
+    // In the game's capacity units, which are tenths of a litre's worth: a 15.625 litre voxel counts 1.5625.
+    float v = g_speed * 0.3f * area * sqrtf(2.f * 9.81f * h) * 100.f / 60.f;   // per tick
     const float per_tick_cap = c.f.cap / (60.f * g_min_fill_s);
     if (v > per_tick_cap) v = per_tick_cap;
-    const float rise = (c.high - c.low) / c.f.cap;        // metres of level per litre
-    float room = (limit - c.level) / rise;
+    float room = litres_below(c, limit) - c.f.liquid;     // litres until the water inside reaches the limit
     if (o.contents) {
-        const float fall = (o.high - o.low) / o.f.cap;
-        const float meet = 0.5f * (o.level - c.level) / (rise + fall);  // don't overshoot the shared level
+        // don't overshoot the level the two rooms would share: move at most a quarter of what closes the gap
+        const float step = c.f.cap * 0.01f < o.f.liquid * 0.5f ? c.f.cap * 0.01f : o.f.liquid * 0.5f;
+        const float closes = (level_of(c, c.f.liquid + step) - c.level) + (o.level - level_of(o, o.f.liquid - step));
+        const float meet = closes > 1e-5f ? 0.25f * (o.level - c.level) / closes * step : step;
         if (room > meet) room = meet;
         if (room > o.f.liquid * 0.5f) room = o.f.liquid * 0.5f;
     }
@@ -239,18 +410,18 @@ void swap(uintptr_t body, const float* dims, float bottom, float top, Side& c, S
 
     // Keep the snapshots right for the next pair in this group.
     c.f = read_fluid(c.contents);
-    c.level = c.low + (c.high - c.low) * (c.f.liquid / c.f.cap);
+    c.level = level_of(c, c.f.liquid);
     c.p = pressure(c.f);
     if (o.contents) {
         o.f = read_fluid(o.contents);
-        o.level = o.low + (o.high - o.low) * (o.f.liquid / o.f.cap);
+        o.level = level_of(o, o.f.liquid);
         o.p = pressure(o.f);
         o.wet = o.f.ok && o.f.liquid > 1.f;
     }
 }
 
-bool read_room(uintptr_t comp, Side& e) {
-    memset(&e, 0, sizeof e);
+bool read_room(uintptr_t body, uintptr_t comp, Side& e) {
+    e = Side{};
     e.contents = comp + kCompContents;
     e.f = read_fluid(e.contents);
     e.low = *reinterpret_cast<const float*>(comp + kCompLow);
@@ -258,7 +429,10 @@ bool read_room(uintptr_t comp, Side& e) {
     if (!e.f.ok || !(e.high > e.low + 0.01f) || !(e.high - e.low < 1000.f)) return false;
     float fill = e.f.liquid / e.f.cap;
     if (fill > 1.f) fill = 1.f;
-    e.level = e.low + (e.high - e.low) * fill;
+    e.box_level = e.low + (e.high - e.low) * fill;
+    e.origin = float(reinterpret_cast<const double*>(body + kBodyDoorMatrix)[13]);
+    e.shape = shape_of(body, comp, e.f.cap);
+    e.level = level_of(e, e.f.liquid);
     e.p = pressure(e.f);
     e.wet = e.f.liquid > 1.f;
     return true;
@@ -266,7 +440,7 @@ bool read_room(uintptr_t comp, Side& e) {
 
 // The outside at an opening whose lowest point is `pos`: sea level there, and the game's sea pressure.
 bool read_outside(uintptr_t body, void* world, const double* pos, Side& e) {
-    memset(&e, 0, sizeof e);
+    e = Side{};
     float height = 0.f;
     if (!g_local_water(reinterpret_cast<void*>(body + kBodyLocalWater), pos, &height)) {
         double out_a[8] = {}, out_b[8] = {};
@@ -274,7 +448,7 @@ bool read_outside(uintptr_t body, void* world, const double* pos, Side& e) {
         g_sea(world, out_a, pos, out_b, &height);
     }
     if (!(height == height)) return false;
-    e.level = height;
+    e.level = e.box_level = height;
     e.wet = double(height) > pos[1];
     const float depth = e.wet ? height - float(pos[1]) : 0.f;
     e.p = 30.f - 29.f / (1.f + depth * 0.001f);  // 0x3144c9
@@ -323,32 +497,26 @@ void doors(uintptr_t body, void* world) {
         const int32_t w = *reinterpret_cast<const int32_t*>(part + kPartWidth);
         const int32_t h = *reinterpret_cast<const int32_t*>(part + kPartHeight);
         if (w < 1 || h < 1 || w > 4000 || h > 4000) continue;
-        // The corners sit on the frame (0.75 m for a 0.5 m hatch, 1.76 m for a 1.5 m door), and the game widens
-        // that by another 0.125 m each way. For the swap we want the real sill and lintel: the opening's own size
-        // (the larger of its two sizes that fits between the corners), centred on them. Otherwise a door whose
-        // sill is just above the sea pulls water in.
-        {
-            const double span = top - bottom, mid = 0.5 * (top + bottom);
-            const double a_m = w * double(kVoxel), b_m = h * double(kVoxel);
-            double open = -1.0;
-            if (a_m <= span + 0.01) open = a_m;
-            if (b_m <= span + 0.01 && b_m > open) open = b_m;
-            if (open < 0.0) open = span;  // lying flat or tilted: the corners' own height
-            if (open < 0.05) open = 0.05;
-            bottom = mid - 0.5 * open, top = mid + 0.5 * open;
-        }
+        // The corners are the opening's own rectangle from the part definition (door_base_pos / door_size: 0.73 m
+        // for the 3-voxel sliding hatch, 1.73 m for the 7-voxel sliding door; the two ints at +0x54 / +0x58 are those
+        // sizes cut down to whole voxels). The game widens that by 0.125 m each way. For the swap the top is the
+        // corners' top, and the sill sits 0.125 m above their bottom: with the game's lower edge a door whose sill
+        // is just above the waves (an open deck at sea level) pulls water in.
+        if (top - bottom > 0.3) bottom += 0.125;
+        if (top < bottom + 0.05) top = bottom + 0.05;
         pos[1] = bottom;
         float dims[3] = {kVoxel, float(w < h ? w : h) * kVoxel, float(w < h ? h : w) * kVoxel};
 
         Side s[2];
-        if (a ? !read_room(a, s[0]) : !read_outside(body, world, pos, s[0])) continue;
-        if (b ? !read_room(b, s[1]) : !read_outside(body, world, pos, s[1])) continue;
-        if (g_debug && (s[0].wet || s[1].wet) && g_door_looks.fetch_add(1) % 300 == 0)
-            swlog("door %p %dx%d voxels, edge %.2f..%.2f | %s level %.2f p %.3f cap %.0f liquid %.0f gas %.1f | "
-                  "%s level %.2f p %.3f cap %.0f liquid %.0f gas %.1f",
-                  reinterpret_cast<void*>(door), w, h, bottom, top, a ? "room" : "sea", s[0].level, s[0].p,
-                  s[0].f.cap, s[0].f.liquid, s[0].f.gas, b ? "room" : "sea", s[1].level, s[1].p, s[1].f.cap,
-                  s[1].f.liquid, s[1].f.gas);
+        if (a ? !read_room(body, a, s[0]) : !read_outside(body, world, pos, s[0])) continue;
+        if (b ? !read_room(body, b, s[1]) : !read_outside(body, world, pos, s[1])) continue;
+        if (g_debug && (s[0].wet || s[1].wet) && g_door_looks.fetch_add(1) % 120 == 0)
+            swlog("door %p %dx%d voxels, edge %.2f..%.2f | %s level %.2f (game's %.2f, %s) p %.3f cap %.0f liquid "
+                  "%.0f gas %.1f | %s level %.2f (game's %.2f, %s) p %.3f cap %.0f liquid %.0f gas %.1f",
+                  reinterpret_cast<void*>(door), w, h, bottom, top, a ? "room" : "sea", s[0].level, s[0].box_level,
+                  s[0].shape ? "shape" : "box", s[0].p, s[0].f.cap, s[0].f.liquid, s[0].f.gas, b ? "room" : "sea",
+                  s[1].level, s[1].box_level, s[1].shape ? "shape" : "box", s[1].p, s[1].f.cap, s[1].f.liquid,
+                  s[1].f.gas);
         g_kind = "door";
         if (a && s[1].wet) swap(body, dims, float(bottom), float(top), s[0], s[1]);
         if (b && s[0].wet) swap(body, dims, float(bottom), float(top), s[1], s[0]);
@@ -413,7 +581,7 @@ void breaches(uintptr_t body, void* world) {
                 if (!read_outside(body, world, pos, e)) continue;
             } else {
                 const uintptr_t comp = ring_at(comps, index);
-                if (!comp || !read_room(comp, e)) continue;
+                if (!comp || !read_room(body, comp, e)) continue;
                 any_room = true;
             }
             ++n;
@@ -493,11 +661,19 @@ bool setup() {
     if (swml2::setting(L"flooding", L"debug", v) == SWML_OK && !v.empty()) g_debug = v[0] == L'1';
     if (swml2::setting(L"flooding", L"doors", v) == SWML_OK && !v.empty()) g_doors = v[0] == L'1';
     if (swml2::setting(L"flooding", L"hull_holes", v) == SWML_OK && !v.empty()) g_breaches = v[0] == L'1';
+    g_shapes = true;
+    for (const Check& c : kMapChecks)
+        if (memcmp(reinterpret_cast<const void*>(base + c.rva), c.b, c.len) != 0) {
+            swlog("code at rva %llx doesn't match: room shapes off, using the game's box water level",
+                  static_cast<unsigned long long>(c.rva));
+            g_shapes = false;
+            break;
+        }
     g_sea = reinterpret_cast<SeaFn>(base + kSeaRva);
     g_local_water = reinterpret_cast<LocalWaterFn>(base + kLocalWaterRva);
     g_ready = true;
-    swlog("ready: speed %.2f, a room fills in no less than %.1f s per opening, doors %d, hull holes %d, debug %d",
-          double(g_speed), double(g_min_fill_s), int(g_doors), int(g_breaches), int(g_debug));
+    swlog("ready: speed %.2f, a room fills in no less than %.1f s per opening, doors %d, hull holes %d, room shapes %d, debug %d",
+          double(g_speed), double(g_min_fill_s), int(g_doors), int(g_breaches), int(g_shapes), int(g_debug));
     mod_status("OK - air escapes through underwater openings (speed %.2gx)", double(g_speed));
     return true;
 }
