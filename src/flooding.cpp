@@ -132,13 +132,23 @@ std::atomic<bool> g_ready{false};
 
 // Settings.
 float g_speed = 1.f;        // multiplies the flow
-float g_min_fill_s = 5.f;   // one opening never fills a room faster than this
+float g_hole_speed = 0.05f;  // the same for holes from hull damage: far below true to life, or one hit sinks a hull
+float g_min_fill_s = 5.f;
+// Preset "pre_space_dlc": the rules of the game before its gas model (read from the 2023-06 exe). Water runs to the
+// level on the other side, no air pocket; a door passes 15.625 per voxel of its opening per second whatever the
+// depth, a damage hole 0.0003 per block face per tick.
+bool g_classic = false;
+const char* g_preset = "balanced";   // one opening never fills a room faster than this
 bool g_debug = false;
+// A room the swap flooded gets its air back when its pressure drops below 1 atm (water pumped out of a room that is
+// sealed again), as if the room had a vent. Off: such a room keeps thin air until something opens it.
+bool g_air_back = true;
 
 bool g_doors = true, g_breaches = true;
 bool g_shapes = false;      // the voxel -> room map checks passed: use each room's real shape for its water level
 
-std::atomic<uint32_t> g_swaps{0}, g_faults{0}, g_logged{0}, g_door_looks{0};
+std::atomic<bool> g_status_set{false};
+std::atomic<uint32_t> g_swaps{0}, g_faults{0}, g_logged{0}, g_door_looks{0}, g_hole_looks{0};
 
 struct Ring { uintptr_t items; uint32_t cap, head, count; };
 bool read_ring(uintptr_t at, Ring& r, uint32_t max_count) {
@@ -196,6 +206,7 @@ struct Shape {
     // profile for the tilt it was last built for
     double up[3] = {2, 2, 2};
     float base = 0.f;                // height of bin 0's lower edge, relative to the matrix origin
+    size_t lowest = 0;               // the voxel that was lowest when the profile was built
     std::vector<float> below;        // litres below the upper edge of each bin
 };
 constexpr float kBin = 0.025f;
@@ -204,22 +215,26 @@ constexpr int kSpread = 10;          // a voxel is kSpread bins tall
 std::mutex g_shapes_lock;
 std::unordered_map<uintptr_t, std::shared_ptr<Shape>> g_shape_of;  // by compartment
 
-void walk(uintptr_t slot, int ox, int oy, int oz, int size, const int32_t* box, uint32_t index,
-          std::vector<int16_t>& out) {
-    (void)box;  // the room's box isn't used to prune: it may not be in the map's voxel numbering
+constexpr size_t kMaxRoomVoxels = 400000;
+
+// Every leaf of the voxel -> room map, sorted into its room's list. One walk serves all rooms of the body.
+void walk(uintptr_t slot, int ox, int oy, int oz, int size, std::vector<std::vector<int16_t>>& rooms) {
     const uintptr_t node = *reinterpret_cast<const uintptr_t*>(slot);
-    if (!node || out.size() > 3u * 400000u) return;
+    if (!node) return;
     if (size == 1) {
         const uint32_t* leaf = *reinterpret_cast<const uint32_t* const*>(node);
-        if (leaf && *leaf == index) {
-            out.push_back(int16_t(ox)), out.push_back(int16_t(oy)), out.push_back(int16_t(oz));
+        if (leaf && *leaf < rooms.size()) {
+            std::vector<int16_t>& out = rooms[*leaf];
+            if (out.size() <= 3 * kMaxRoomVoxels) {  // one past the limit marks the list as cut short
+                out.push_back(int16_t(ox)), out.push_back(int16_t(oy)), out.push_back(int16_t(oz));
+            }
         }
         return;
     }
     const int half = size / 2;
     for (int c = 0; c < 8; ++c)
         walk(node + ((c & 1) ? 8 : 0) + ((c & 2) ? 0x10 : 0) + ((c & 4) ? 0x20 : 0), ox + ((c & 1) ? half : 0),
-             oy + ((c & 2) ? half : 0), oz + ((c & 4) ? half : 0), half, box, index, out);
+             oy + ((c & 2) ? half : 0), oz + ((c & 4) ? half : 0), half, rooms);
 }
 
 // The room's shape with its profile for the body's tilt now, or null (then the box level is used).
@@ -233,26 +248,43 @@ std::shared_ptr<Shape> shape_of(uintptr_t body, uintptr_t comp, float cap) {
         if (it != g_shape_of.end()) sh = it->second;
     }
     if (!sh || sh->body != body || sh->cap != cap || memcmp(sh->box, box, sizeof sh->box) != 0) {
+        // Build every room of this body from one walk of the map: a walk visits the whole vehicle, so one per room
+        // would stall a tick on a ship with many rooms.
         Ring comps;
         if (!read_ring(body + kBodyComps, comps, 65536)) return nullptr;
-        uint32_t index = comps.count;
-        for (uint32_t i = 0; i < comps.count; ++i)
-            if (ring_at(comps, i) == comp) { index = i; break; }
-        if (index == comps.count) return nullptr;
-        auto made = std::make_shared<Shape>();
-        made->body = body, made->index = index, made->cap = cap;
-        memcpy(made->box, box, sizeof made->box);
+        bool known = false;  // a room that isn't this body's would cost a whole walk on every call
+        for (uint32_t i = 0; i < comps.count && !known; ++i) known = ring_at(comps, i) == comp;
+        if (!known) return nullptr;
+        std::vector<std::vector<int16_t>> rooms(comps.count);
         for (int o = 0; o < 8; ++o)
             walk(body + kBodyVoxelRoots + 8 * o, (o & 1) ? 0 : -kTreeSize, (o & 2) ? 0 : -kTreeSize,
-                 (o & 4) ? 0 : -kTreeSize, kTreeSize, box, index, made->vox);
-        // The voxels must roughly account for the room's capacity, or the map isn't what we think. The game's
-        // capacity is 1.5625 per voxel (a tenth of a voxel's 15.625 litres), seen live: 3115 voxels, capacity 4861.
-        const float litres = float(made->vox.size() / 3) * 1.5625f;
-        if (litres < cap * 0.5f || litres > cap * 2.f) made->vox.clear();
-        sh = made;
+                 (o & 4) ? 0 : -kTreeSize, kTreeSize, rooms);
+        std::vector<std::pair<uintptr_t, std::shared_ptr<Shape>>> built;
+        built.reserve(comps.count);
+        sh = nullptr;
+        for (uint32_t i = 0; i < comps.count; ++i) {
+            const uintptr_t room = ring_at(comps, i);
+            if (!room) continue;
+            auto made = std::make_shared<Shape>();
+            made->body = body, made->index = i;
+            made->cap = room == comp ? cap : *reinterpret_cast<const float*>(room + kCompContents + kCap);
+            memcpy(made->box, reinterpret_cast<const void*>(room), sizeof made->box);
+            made->vox = std::move(rooms[i]);
+            // The voxels must account for the room's capacity, or the map isn't what we think: 1.5625 per voxel
+            // (seen live: 3115 voxels, capacity 4861). A list that hit the limit is only part of the room.
+            const float litres = float(made->vox.size() / 3) * 1.5625f;
+            if (made->vox.size() > 3 * kMaxRoomVoxels || litres < made->cap * 0.5f || litres > made->cap * 2.f)
+                made->vox.clear();
+            if (room == comp) sh = made;
+            built.emplace_back(room, std::move(made));
+        }
+        if (!sh) return nullptr;
         std::lock_guard<std::mutex> lock(g_shapes_lock);
-        if (g_shape_of.size() > 2000) g_shape_of.clear();
-        g_shape_of[comp] = sh;
+        // Drop old entries now and then, but not so often that a scene with more rooms than this re-walks every tick.
+        static uint64_t last_wipe = 0;  // guarded by g_shapes_lock
+        const uint64_t now = GetTickCount64();
+        if (g_shape_of.size() > 4000 && now - last_wipe > 60000) g_shape_of.clear(), last_wipe = now;
+        for (auto& b : built) g_shape_of[b.first] = std::move(b.second);
     }
     const size_t n = sh->vox.size() / 3;
     if (!n) return nullptr;
@@ -261,17 +293,17 @@ std::shared_ptr<Shape> shape_of(uintptr_t body, uintptr_t comp, float cap) {
     const double* m = reinterpret_cast<const double*>(body + kBodyDoorMatrix);
     const double up[3] = {m[1], m[5], m[9]};
     const double d = fabs(up[0] - sh->up[0]) + fabs(up[1] - sh->up[1]) + fabs(up[2] - sh->up[2]);
+    const double q = double(kVoxel);
+    const int16_t* v = sh->vox.data();
     if (d > 0.004 || sh->below.empty()) {
-        const double q = double(kVoxel);
         double lo = 1e300, hi = -1e300;
-        const int16_t* v = sh->vox.data();
+        size_t lowest = 0;
         for (size_t i = 0; i < n; ++i) {
             const double y = (up[0] * v[3 * i] + up[1] * v[3 * i + 1] + up[2] * v[3 * i + 2]) * q;
-            if (y < lo) lo = y;
+            if (y < lo) lo = y, lowest = i;
             if (y > hi) hi = y;
         }
         if (!(hi - lo < 300.0)) return nullptr;
-        sh->base = float(lo) - 0.5f * kVoxel;
         const size_t bins = size_t((hi - lo) / kBin) + kSpread + 2;
         sh->below.assign(bins, 0.f);
         const float each = sh->cap / float(n) / float(kSpread);
@@ -283,7 +315,12 @@ std::shared_ptr<Shape> shape_of(uintptr_t body, uintptr_t comp, float cap) {
         float sum = 0.f;
         for (float& x : sh->below) { sum += x; x = sum; }
         sh->up[0] = up[0], sh->up[1] = up[1], sh->up[2] = up[2];
+        sh->lowest = lowest;
     }
+    // The profile's height above the matrix origin, from its lowest voxel under the tilt right now: between
+    // rebuilds a small trim still moves a room far from the origin up or down by centimetres.
+    const size_t k = sh->lowest < n ? sh->lowest : 0;
+    sh->base = float((up[0] * v[3 * k] + up[1] * v[3 * k + 1] + up[2] * v[3 * k + 2]) * q) - 0.5f * kVoxel;
     return sh;
 }
 
@@ -331,9 +368,90 @@ float litres_below(const Side& e, float y) {
 }
 constexpr int kMaxSides = 8;
 
-const char* g_kind = "hole";  // what the swap being logged goes through; only read for the debug log
+// What each room has taken in this tick, over all its openings: the fill cap is per room, so a room torn open by
+// twenty holes doesn't fill twenty times as fast as the cap allows. Reset per body per tick (after_transfer).
+thread_local std::vector<std::pair<uintptr_t, float>> t_taken;
+float& taken(uintptr_t contents) {
+    for (auto& e : t_taken) if (e.first == contents) return e.second;
+    t_taken.emplace_back(contents, 0.f);
+    return t_taken.back().second;
+}
 
-void log_swap(uintptr_t body, const float* dims, float bottom, float top, const Side& c, const Side& o, float litres) {
+// Rooms the swap has let air out of, per body. Such a room counts as vented: while it holds water and its pressure
+// is under 1 atm (someone is pumping it out), it is topped up with air to 1 atm, however much that takes. Air it
+// passes on to a neighbour through an open door is replaced too. Once the room is dry and at 1 atm it is forgotten.
+// Rooms the swap never filled are left alone: one someone pumped the air out of on purpose, or one open to space.
+// Forgotten when the vehicle is reloaded.
+struct Owed { uintptr_t contents; float cap; uint32_t given; };
+struct Debts { uint64_t seen = 0; std::vector<Owed> list; };
+std::mutex g_owed_lock;
+std::unordered_map<uintptr_t, Debts> g_owed;  // by body
+std::atomic<uint32_t> g_owed_bodies{0};
+
+// The swap let air out of room `to`.
+void owe(uintptr_t body, uintptr_t to, float to_cap) {
+    std::lock_guard<std::mutex> lock(g_owed_lock);
+    const uint64_t now = GetTickCount64();
+    if (g_owed.size() > 512 && !g_owed.count(body))  // drop bodies that are gone: a live one is seen every tick
+        for (auto it = g_owed.begin(); it != g_owed.end();) it = now - it->second.seen > 60000 ? g_owed.erase(it) : ++it;
+    Debts& d = g_owed[body];
+    if (d.list.empty()) d.seen = now;
+    g_owed_bodies.store(uint32_t(g_owed.size()));
+    for (Owed& e : d.list)
+        if (e.contents == to) { e.cap = to_cap; return; }
+    if (d.list.size() < 4096) d.list.push_back({to, to_cap, 0});
+}
+
+// Top the body's vented rooms up to 1 atm.
+void air_back(uintptr_t body) {
+    if (!g_owed_bodies.load(std::memory_order_relaxed)) return;
+    std::vector<Owed> list;
+    {
+        std::lock_guard<std::mutex> lock(g_owed_lock);
+        auto it = g_owed.find(body);
+        if (it == g_owed.end()) return;
+        it->second.seen = GetTickCount64();
+        list = it->second.list;
+    }
+    // The game's memory is read and written outside the lock: a fault in there must not leave it held.
+    Ring comps;
+    const bool rooms = read_ring(body + kBodyComps, comps, 65536);
+    for (Owed& e : list) {
+        const float cap = e.cap;
+        e.cap = 0.f;  // 0 = forget this room
+        bool live = false;
+        for (uint32_t i = 0; rooms && i < comps.count && !live; ++i) {
+            const uintptr_t comp = ring_at(comps, i);
+            live = comp && comp + kCompContents == e.contents;
+        }
+        if (!live) continue;
+        Fluid f = read_fluid(e.contents);
+        if (!f.ok || f.cap != cap) continue;
+        const float space = f.cap - f.liquid, p = pressure(f);
+        if (f.liquid < 1.f && p >= 0.999f) continue;      // dry and back at 1 atm: done
+        e.cap = cap;
+        if (!(space > 8.f) || !(p < 1.f)) continue;
+        float add = (1.f - p) * space / 60.f;  // above 8 of free space the gas term is 60 x gas / space
+        const float lacks = f.cap / 60.f - f.gas;         // never past a dry room's fill of air at 1 atm
+        if (add > lacks) add = lacks;
+        if (!(add > 1e-5f)) continue;
+        f.amount[3] += add;
+        write_total(e.contents);
+        const uint32_t k = e.given++;
+        if (g_debug && (k < 3 || k % 600 == 0))
+            swlog("air back: room cap %.0f liquid %.0f at %.3f atm gets %.3f gas", f.cap, f.liquid, p, add);
+    }
+    std::lock_guard<std::mutex> lock(g_owed_lock);
+    auto it = g_owed.find(body);
+    if (it == g_owed.end()) return;
+    // A body is handled by one thread at a time, so nothing else has touched its list in between.
+    it->second.list.clear();
+    for (const Owed& e : list) if (e.cap > 0.f) it->second.list.push_back(e);
+    if (it->second.list.empty()) g_owed.erase(it), g_owed_bodies.store(uint32_t(g_owed.size()));
+}
+
+void log_swap(uintptr_t body, bool hole, const float* dims, float bottom, float top, const Side& c, const Side& o,
+              float litres) {
     const uint32_t n = g_swaps.fetch_add(1) + 1;
     if (n == 1) swlog("first swap: air is escaping through an underwater opening");
     if (!g_debug) return;
@@ -342,14 +460,18 @@ void log_swap(uintptr_t body, const float* dims, float bottom, float top, const 
     g_logged.store(k + 1);
     swlog("swap #%u body %p %s %.2fx%.2fx%.2f m, edge %.2f..%.2f | room cap %.0f L level %.2f (%.2f..%.2f) "
           "p %.3f | %s level %.2f p %.3f | %.2f L this tick",
-          n, reinterpret_cast<void*>(body), g_kind, dims[0], dims[1], dims[2], bottom, top, c.f.cap, c.level, c.low,
+          n, reinterpret_cast<void*>(body), hole ? "hole" : "door", dims[0], dims[1], dims[2], bottom, top, c.f.cap, c.level, c.low,
           c.high,
           c.p, o.contents ? "room" : "sea", o.level, o.p, litres);
 }
 
 // Water from `o` into `c`, the same volume of air from `c` out (into `o` when it's a room).
-void swap(uintptr_t body, const float* dims, float bottom, float top, Side& c, Side& o) {
-    const float limit = o.level < top ? o.level : top;    // the water inside can rise this far
+// `area` is the opening in m2, `speed` the flow scale (doors: g_speed, damage holes: g_hole_speed). `fixed` is the
+// pre-Space-DLC flow per tick for this opening, `hole` says it's hull damage.
+void swap(uintptr_t body, const float* dims, float area, float speed, float fixed, bool hole, float bottom, float top,
+          Side& c, Side& o) {
+    // the water inside can rise this far
+    const float limit = g_classic ? o.level : (o.level < top ? o.level : top);
     if (!(c.level < limit - 0.01f)) return;
     const float base = c.level > bottom ? c.level : bottom;
     const float head = o.level - base;
@@ -358,22 +480,29 @@ void swap(uintptr_t body, const float* dims, float bottom, float top, Side& c, S
     const float space = c.f.cap - c.f.liquid;
     if (!(space > 9.f) || !(c.f.gas > 0.f)) return;
 
-    // Two-way flow through one opening: about a third of a clean one-way orifice flow.
-    float area = dims[1] * dims[2] < 16.f ? dims[1] * dims[2] : 16.f;  // the two largest sides, m2
+    // Two-way flow through one opening is a fraction of a clean one-way orifice flow: `coef` of it. Holes use 0.3 on
+    // their face area. Doors use 0.15 on the real opening: about the flow of the 0.3 on the smaller whole-voxel area
+    // that the door speed was tuned and tested with (sliding hatch about 7% more, sliding door about 16% less).
+    const float coef = hole ? 0.3f : 0.15f;
+    if (area > 16.f) area = 16.f;
     // Only the part of the opening the outside water covers lets it in: a wave crest a hand above a door sill is a
     // thin sheet over the sill, not the whole doorway.
     const float tall = top - bottom;
+    float covered = 1.f;
     if (tall > 0.05f) {
-        float covered = (o.level - bottom) / tall;
+        covered = (o.level - bottom) / tall;
         covered = covered < 0.f ? 0.f : covered > 1.f ? 1.f : covered;
         area *= covered;
     }
     const float h = head < 10.f ? head : 10.f;
     // In the game's capacity units, which are tenths of a litre's worth: a 15.625 litre voxel counts 1.5625.
-    float v = g_speed * 0.3f * area * sqrtf(2.f * 9.81f * h) * 100.f / 60.f;   // per tick
-    const float per_tick_cap = c.f.cap / (60.f * g_min_fill_s);
-    if (v > per_tick_cap) v = per_tick_cap;
+    float v = speed * coef * area * sqrtf(2.f * 9.81f * h) * 100.f / 60.f;   // per tick
+    float& had = taken(c.contents);
+    const float per_tick_cap = c.f.cap / (60.f * g_min_fill_s) - had;
+    if (g_classic) v = hole ? fixed : fixed * covered;
+    else if (v > per_tick_cap) v = per_tick_cap;
     float room = litres_below(c, limit) - c.f.liquid;     // litres until the water inside reaches the limit
+    if (g_classic && !hole) room *= 0.5f;                 // the old door rule: at most half of what closes the gap
     if (o.contents) {
         // don't overshoot the level the two rooms would share: move at most a quarter of what closes the gap
         const float step = c.f.cap * 0.01f < o.f.liquid * 0.5f ? c.f.cap * 0.01f : o.f.liquid * 0.5f;
@@ -387,12 +516,15 @@ void swap(uintptr_t body, const float* dims, float bottom, float top, Side& c, S
     if (!(v > 1e-4f)) return;
 
     const float gas_part = v / space;
+    float gas_out = 0.f;
     for (int t = 0; t < kTypes; ++t) {
         if (!((kGasMask >> t) & 1)) continue;
         const float d = c.f.amount[t] * gas_part;
         c.f.amount[t] -= d;
+        gas_out += d;
         if (o.contents) o.f.amount[t] += d;
     }
+    if (g_air_back && gas_out > 0.f) owe(body, c.contents, c.f.cap);
     if (o.contents) {
         const float liquid_part = v / o.f.liquid;
         for (int t = 0; t < kTypes; ++t) {
@@ -406,7 +538,8 @@ void swap(uintptr_t body, const float* dims, float bottom, float top, Side& c, S
         c.f.amount[kSeaWater] += v;
     }
     write_total(c.contents);
-    log_swap(body, dims, bottom, top, c, o, v);
+    had += v;
+    log_swap(body, hole, dims, bottom, top, c, o, v);
 
     // Keep the snapshots right for the next pair in this group.
     c.f = read_fluid(c.contents);
@@ -506,6 +639,21 @@ void doors(uintptr_t body, void* world) {
         if (top < bottom + 0.05) top = bottom + 0.05;
         pos[1] = bottom;
         float dims[3] = {kVoxel, float(w < h ? w : h) * kVoxel, float(w < h ? h : w) * kVoxel};
+        // The opening's real area, from its corner rectangle: the two shorter of the three distances from one
+        // corner to the others are its sides (the longest is the diagonal). w and h are those sides cut down to
+        // whole voxels, which is about half the area for a hatch.
+        float door_area = dims[1] * dims[2];
+        {
+            float e[3];
+            for (int c = 1; c < 4; ++c) {
+                const float dx = corner[3 * c] - corner[0], dy = corner[3 * c + 1] - corner[1],
+                            dz = corner[3 * c + 2] - corner[2];
+                e[c - 1] = sqrtf(dx * dx + dy * dy + dz * dz);
+            }
+            const float longest = e[0] > e[1] ? (e[0] > e[2] ? e[0] : e[2]) : (e[1] > e[2] ? e[1] : e[2]);
+            const float real = e[0] * e[1] * e[2] / (longest > 1e-3f ? longest : 1e-3f);
+            if (real > 0.01f && real < 400.f) door_area = real;
+        }
 
         Side s[2];
         if (a ? !read_room(body, a, s[0]) : !read_outside(body, world, pos, s[0])) continue;
@@ -517,9 +665,9 @@ void doors(uintptr_t body, void* world) {
                   s[0].shape ? "shape" : "box", s[0].p, s[0].f.cap, s[0].f.liquid, s[0].f.gas, b ? "room" : "sea",
                   s[1].level, s[1].box_level, s[1].shape ? "shape" : "box", s[1].p, s[1].f.cap, s[1].f.liquid,
                   s[1].f.gas);
-        g_kind = "door";
-        if (a && s[1].wet) swap(body, dims, float(bottom), float(top), s[0], s[1]);
-        if (b && s[0].wet) swap(body, dims, float(bottom), float(top), s[1], s[0]);
+        const float old_rate = float(w) * float(h) * 15.625f / 60.f;
+        if (a && s[1].wet) swap(body, dims, door_area, g_speed, old_rate, false, float(bottom), float(top), s[0], s[1]);
+        if (b && s[0].wet) swap(body, dims, door_area, g_speed, old_rate, false, float(bottom), float(top), s[1], s[0]);
     }
 }
 
@@ -568,6 +716,11 @@ void breaches(uintptr_t body, void* world) {
         pos[1] = bottom;
 
         Side s[kMaxSides];
+        uint32_t faces[kMaxSides] = {};  // block faces where the hole touches each side, 0.0625 m2 each
+        // Where the cavity meets each side: lowest and highest world height of that side's faces. One group is a
+        // whole blast cavity, so its box can reach below the waterline inside the hull while it only meets the sea
+        // up on deck; the box alone would then let the sea in through an intact hull.
+        float mouth_lo[kMaxSides], mouth_hi[kMaxSides];
         int n = 0;
         bool outside_seen = false, any_room = false;
         for (uint32_t si = 0; si < sides.count; ++si) {
@@ -575,32 +728,99 @@ void breaches(uintptr_t body, void* world) {
             if (!side) continue;
             const uint32_t index = *reinterpret_cast<const uint32_t*>(side + kSideComp);
             Side& e = s[n];
+            // This side's mouth, from its face list (24-byte items: pointer to a voxel record with its voxel
+            // x, y, z as ints at +8). Falls back to the group's box when the list can't be read.
+            float lo_y = float(bottom), hi_y = float(top);
+            Ring items;
+            if (read_ring(side, items, 100000)) {
+                double fl = 1e300, fh = -1e300;
+                const uint32_t step = items.count > 2048 ? items.count / 2048 : 1;  // sample very long lists
+                for (uint32_t k = 0; k < items.count; k += step) {
+                    const uintptr_t rec =
+                        *reinterpret_cast<const uintptr_t*>(items.items + 24ull * ((items.head + k) % items.cap));
+                    if (!rec) continue;
+                    const int32_t* vx = reinterpret_cast<const int32_t*>(rec + 8);
+                    bool inside = true;  // the record must be a voxel of this hole
+                    for (int a = 0; a < 3; ++a) inside = inside && vx[a] >= lo[a] - 2 && vx[a] <= hi[a] + 2;
+                    if (!inside) continue;
+                    const double x = double(float(vx[0]) * kVoxel - off[0]), y = double(float(vx[1]) * kVoxel - off[1]),
+                                 z = double(float(vx[2]) * kVoxel - off[2]);
+                    const double wy = m[1] * x + m[5] * y + m[9] * z + m[13];
+                    if (wy < fl) fl = wy;
+                    if (wy > fh) fh = wy;
+                }
+                if (fh >= fl) {
+                    if (float(fl) - 0.125f > lo_y) lo_y = float(fl) - 0.125f;
+                    if (float(fh) + 0.125f < hi_y) hi_y = float(fh) + 0.125f;
+                    if (hi_y < lo_y + 0.05f) hi_y = lo_y + 0.05f;
+                }
+            }
+            mouth_lo[n] = lo_y, mouth_hi[n] = hi_y;
             if (index >= comps.count) {
                 if (outside_seen) continue;
                 outside_seen = true;
-                if (!read_outside(body, world, pos, e)) continue;
+                double at[3] = {pos[0], double(lo_y), pos[2]};
+                if (!read_outside(body, world, at, e)) continue;
             } else {
                 const uintptr_t comp = ring_at(comps, index);
                 if (!comp || !read_room(body, comp, e)) continue;
                 any_room = true;
             }
+            faces[n] = *reinterpret_cast<const uint32_t*>(side + 0x10);
             ++n;
         }
         if (!any_room || n < 2) continue;
-        g_kind = "hole";
+        if (g_debug) {
+            bool wet = false;
+            for (int i = 0; i < n; ++i) wet = wet || s[i].wet;
+            const uint32_t k = g_hole_looks.fetch_add(1);
+            if (wet && (k < 200 || k % 601 == 0)) {  // 601: with several holes open the lines rotate among them
+                swlog("hole %p box %d,%d,%d..%d,%d,%d edge %.2f..%.2f, %d sides",
+                      reinterpret_cast<void*>(group), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], bottom, top, n);
+                for (int i = 0; i < n; ++i)
+                    swlog("  %s faces %u mouth %.2f..%.2f level %.2f (game's %.2f, %s) span %.2f..%.2f p %.3f cap %.0f "
+                          "liquid %.0f gas %.1f",
+                          s[i].contents ? "room" : "sea", faces[i], mouth_lo[i], mouth_hi[i], s[i].level, s[i].box_level, s[i].shape ? "shape" : "box",
+                          s[i].low, s[i].high, s[i].p, s[i].f.cap, s[i].f.liquid, s[i].f.gas);
+            }
+        }
         for (int c = 0; c < n; ++c) {
             if (!s[c].contents) continue;
+            // The old game's rule: only the side with the highest water gives. Picked per receiving room, among the
+            // sides whose water stands over both mouths: a room with a puddle below its own mouth must not shut
+            // out the sea.
+            int src = -1;
+            if (g_classic)
+                for (int i = 0; i < n; ++i) {
+                    if (i == c || !s[i].wet || s[i].contents == s[c].contents) continue;
+                    const float over = mouth_lo[c] > mouth_lo[i] ? mouth_lo[c] : mouth_lo[i];
+                    if (s[i].level > over + 0.05f && (src < 0 || s[i].level > s[src].level)) src = i;
+                }
             for (int o = 0; o < n; ++o)
-                if (o != c && s[o].wet && s[c].contents != s[o].contents)
-                    swap(body, dims, float(bottom), float(top), s[c], s[o]);
+                if (o != c && s[o].wet && s[c].contents != s[o].contents && (!g_classic || o == src)) {
+                    // The hole is as wide as the narrower of its two mouths. The box can be far bigger than the
+                    // hole (one blast is one box), so it only bounds the area.
+                    const uint32_t f = faces[c] < faces[o] ? faces[c] : faces[o];
+                    float area = float(f < 100000u ? f : 100000u) * kVoxel * kVoxel;
+                    if (area > dims[1] * dims[2]) area = dims[1] * dims[2];
+                    if (area < kVoxel * kVoxel) area = kVoxel * kVoxel;
+                    // Water has to get over both mouths' lower edges; air gets out up to the lower of their tops.
+                    const float sill = mouth_lo[c] > mouth_lo[o] ? mouth_lo[c] : mouth_lo[o];
+                    float lid = mouth_hi[c] < mouth_hi[o] ? mouth_hi[c] : mouth_hi[o];
+                    if (lid < sill + 0.05f) lid = sill + 0.05f;
+                    swap(body, dims, area, g_hole_speed, float(faces[o]) * 0.0003f / float(n - 1), true, sill, lid,
+                         s[c], s[o]);
+                }
         }
     }
 }
 
 void after_transfer(uintptr_t body, void* world) {
+    t_taken.clear();
     __try {
         if (g_doors) doors(body, world);
         if (g_breaches) breaches(body, world);
+        if (g_air_back) air_back(body);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (g_faults.fetch_add(1) + 1 >= 3 && g_ready.exchange(false)) {
             swlog("reading the game's compartments faulted 3 times; Real Flooding turns itself off");
@@ -611,12 +831,15 @@ void after_transfer(uintptr_t body, void* world) {
 
 void __fastcall transfer_detour(void* body, void* a2, void* a3, void* world, void* a5, uint32_t a6) {
     g_transfer(body, a2, a3, world, a5, a6);
-    if (g_ready.load(std::memory_order_relaxed) && body && world)
+    if (g_ready.load(std::memory_order_relaxed) && body && world) {
+        // The SDK sets a plain "OK" after setup, so the preset goes into the status here, once.
+        if (!g_status_set.exchange(true)) mod_status("OK - rooms keep flooding (preset %s)", g_preset);
         after_transfer(reinterpret_cast<uintptr_t>(body), world);
+    }
 }
 
 bool install_hook() {
-    if (!g_ready) return true;  // switched off in setup(); nothing to hook
+    if (!g_ready) return false;  // switched off in setup(): the SDK then reports that nothing could be installed
     if (!hook_address(game_base() + kTransferRva, reinterpret_cast<void*>(&transfer_detour),
                       reinterpret_cast<void**>(&g_transfer))) {
         g_ready = false;
@@ -646,21 +869,38 @@ bool setup() {
     for (const Check& c : kChecks)
         if (memcmp(reinterpret_cast<const void*>(base + c.rva), c.b, c.len) != 0) {
             swlog("code at rva %llx doesn't match: off", static_cast<unsigned long long>(c.rva));
-            mod_status("Off: the game code it needs looks different");
             return true;
         }
     for (const FloatCheck& f : kFloats)
         if (*reinterpret_cast<const float*>(base + f.rva) != f.v) {
             swlog("constant at rva %llx isn't %g: off", static_cast<unsigned long long>(f.rva), double(f.v));
-            mod_status("Off: the game's pressure numbers look different");
             return true;
         }
-    setting_number(L"speed", 0.01, 100.0, g_speed);
-    setting_number(L"min_fill_seconds", 0.5, 3600.0, g_min_fill_s);
     std::wstring v;
+    if (swml2::setting(L"flooding", L"preset", v) == SWML_OK && !v.empty()) {
+        if (v == L"realistic") g_preset = "realistic", g_hole_speed = 1.f;
+        else if (v == L"pre_space_dlc") g_preset = "pre_space_dlc", g_classic = true;
+        else if (v == L"custom") {
+            g_preset = "custom";
+            setting_number(L"speed", 0.01, 100.0, g_speed);
+            setting_number(L"hole_speed", 0.0001, 100.0, g_hole_speed);
+            setting_number(L"min_fill_seconds", 0.5, 3600.0, g_min_fill_s);
+        } else if (v != L"balanced") swlog("setting preset='%ls' is not a preset; using balanced", v.c_str());
+    }
+    if (strcmp(g_preset, "custom") != 0) {
+        // Someone who set these before presets existed should learn why they no longer do anything.
+        float sp = 1.f, hs = 0.05f, mf = 5.f;
+        setting_number(L"speed", 0.01, 100.0, sp);
+        setting_number(L"hole_speed", 0.0001, 100.0, hs);
+        setting_number(L"min_fill_seconds", 0.5, 3600.0, mf);
+        if (sp != 1.f || hs != 0.05f || mf != 5.f)
+            swlog("speed, hole_speed or min_fill_seconds is set, but preset is %s: they only count with preset=custom",
+                  g_preset);
+    }
     if (swml2::setting(L"flooding", L"debug", v) == SWML_OK && !v.empty()) g_debug = v[0] == L'1';
     if (swml2::setting(L"flooding", L"doors", v) == SWML_OK && !v.empty()) g_doors = v[0] == L'1';
     if (swml2::setting(L"flooding", L"hull_holes", v) == SWML_OK && !v.empty()) g_breaches = v[0] == L'1';
+    if (swml2::setting(L"flooding", L"air_returns", v) == SWML_OK && !v.empty()) g_air_back = v[0] == L'1';
     g_shapes = true;
     for (const Check& c : kMapChecks)
         if (memcmp(reinterpret_cast<const void*>(base + c.rva), c.b, c.len) != 0) {
@@ -672,9 +912,13 @@ bool setup() {
     g_sea = reinterpret_cast<SeaFn>(base + kSeaRva);
     g_local_water = reinterpret_cast<LocalWaterFn>(base + kLocalWaterRva);
     g_ready = true;
-    swlog("ready: speed %.2f, a room fills in no less than %.1f s per opening, doors %d, hull holes %d, room shapes %d, debug %d",
-          double(g_speed), double(g_min_fill_s), int(g_doors), int(g_breaches), int(g_shapes), int(g_debug));
-    mod_status("OK - air escapes through underwater openings (speed %.2gx)", double(g_speed));
+    if (g_classic)
+        swlog("ready: preset %s (the old game's rates, no fill-time limit), doors %d, hull holes %d, room shapes %d, air returns %d, debug %d",
+              g_preset, int(g_doors), int(g_breaches), int(g_shapes), int(g_air_back), int(g_debug));
+    else
+        swlog("ready: preset %s, speed %.2f, hole speed %.3f, a room fills in no less than %.1f s, doors %d, hull holes %d, room shapes %d, air returns %d, debug %d",
+              g_preset, double(g_speed), double(g_hole_speed), double(g_min_fill_s), int(g_doors), int(g_breaches),
+              int(g_shapes), int(g_air_back), int(g_debug));
     return true;
 }
 ModSetup registration{setup};

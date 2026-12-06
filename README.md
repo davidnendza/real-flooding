@@ -16,19 +16,24 @@ opening 2 m down). With this mod the air gets out through the opening the water 
 - It stops when the water inside reaches the top edge of the opening, or the level on the other side. Air above the
   top edge stays trapped, so a room with a low opening keeps an air pocket and a room with a hatch in its ceiling fills.
 - Between two rooms the air moves into the other room, so flooding spreads through open doors.
-- It works on open doors and hatches and on holes from hull damage.
+- It works on open doors and hatches and on holes from hull damage. A hole only lets the sea in where it actually
+  opens to the outside below the waterline: damage up on deck does not flood a room under it.
 - A door whose sill is above the water doesn't let the sea in. When a wave tops the sill, only the part of the opening
   the water covers lets it in.
 - The water height in a room comes from the room's real shape. The game's own number treats every room as a box, which
   in a hull-shaped room made the flooding stop short of the opening's top.
-- Water comes in at about the rate a real opening of that size would give.
+- Through doors and hatches water comes in at a rate set by the opening's real size and how deep it is under water,
+  about half of what a clean hole of that size would pass (water and air share the opening).
+- Holes from hull damage are much slower than that by default. A blast hole is many square metres, and at a
+  true-to-life rate one hit sinks a hull that is a single room within seconds. The `realistic` preset does that.
 
 ## Beta: what to expect
 
 - Vehicles that used to float with an open hatch or a hole below the waterline now flood and sink. That's the point.
-- Tested in single player with doors and hatches. Holes from hull damage and multiplayer are untested.
+- The default preset is tested in single player with doors, hatches and a warhead hole. The `pre_space_dlc` and
+  `realistic` presets are new and little tested. Multiplayer is untested.
 - Once a vehicle has sunk, a little water can pass back and forth between two flooded rooms without changing either.
-- Too slow or too fast? Change `speed` in the settings (10 is roughly how fast versions before 0.3.0 flooded).
+- Too slow or too fast? Pick another `preset` in the settings, or `custom` to set the speeds yourself.
 
 ## Install
 
@@ -40,13 +45,32 @@ saves.
 
 ## Settings
 
-`settings.default.ini`, section `[flooding]`:
+`settings.default.ini`, section `[flooding]`. Pick a `preset`:
 
-- `speed`: scales how fast water and air swap, 0.01 to 100, default 1 (about what a real opening of that size does).
-  Before 0.3.0 the same setting ran 10 times faster.
-- `min_fill_seconds`: one opening never fills a room faster than this, default 5.
+| Preset | Doors and hatches | Holes from hull damage | How far a room fills |
+|---|---|---|---|
+| `balanced` (default) | The tested rate for the opening's size and depth | 20 times slower than true to life, so a hit leaves time to react | Up to the top edge of the door, hatch or hole. Air above that edge can't get out and stays as a pocket |
+| `realistic` | Same as `balanced` | True-to-life rate: one blast hole sinks a single-room hull in seconds | Up to the top edge of the door, hatch or hole. Air above that edge can't get out and stays as a pocket |
+| `pre_space_dlc` | The old game's fixed rate per door size, whatever the depth | The old game's rate, very slow | Up to the sea level outside, however high the opening is. No air pocket |
+| `custom` | `speed` | `hole_speed` | Up to the top edge of the door, hatch or hole. Air above that edge can't get out and stays as a pocket |
+
+`pre_space_dlc` follows the rules read from the game as it was before the Space DLC added air pressure. Like every
+preset it has `air_returns` on, so a room pumped out again is back at normal pressure, as in the old game.
+
+With `preset=custom`:
+
+- `speed`: doors and hatches, 0.01 to 100. 1 is the tested default; 2 gives the same flow per square metre as
+  `hole_speed` 1.
+- `hole_speed`: holes from hull damage, 0.0001 to 100. 1 is true to life, `balanced` uses 0.05.
+- `min_fill_seconds`: all its openings together never fill a room faster than this, 0.5 to 3600, default 5.
+
+Always:
+
 - `doors`: 1 = act on open doors and hatches.
 - `hull_holes`: 1 = act on holes from hull damage.
+- `air_returns`: 1 (default) = a flooded room is topped up with air to normal pressure while its water is pumped out,
+  as if it had a vent, until it is dry. 0 = a room that is sealed again keeps thin air until a door or hatch to the outside is opened. This is
+  forgotten when the vehicle is saved and loaded again.
 - `debug`: 1 = write each swap's numbers to the log. Useful for a bug report, not for play.
 
 Restart the game after changing them.
@@ -54,8 +78,7 @@ Restart the game after changing them.
 ## Game updates
 
 Made on Stormworks build PE `0x6b0b0b98`. At start it checks the game code it relies on and switches itself off if
-that code has moved; its log says so. The SWML window can still show "OK" in that case, so check the log if nothing
-seems to happen.
+that code has moved. The SWML window then shows that nothing could be installed, and its log says why.
 
 ## Building from source
 
