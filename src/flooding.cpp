@@ -117,6 +117,25 @@ const Check kMapChecks[] = {
     {0x8e15ad, 9, {0x4d, 0x8b, 0x20, 0x4c, 0x8b, 0xea, 0x4d, 0x85, 0xe4}},                    // the tree walk
     {0x8e1633, 5, {0xb8, 0x20, 0x00, 0x00, 0x00}},
 };
+// Leak spray: the game's own particle code, used to show water coming in through hull holes (vault note
+// reference-leak-visuals-particles-damage-draw). The door code makes its spray the same way at 0x49d6a6..0x49d884.
+// If these differ only the spray is off.
+constexpr uintptr_t kEmitCreateRva = 0x308c50, kEmitSpawnRva = 0x3060f0, kEmitReleaseRva = 0x8ce2d0;
+constexpr uintptr_t kMgrTickRva = 0x308f20, kMgrSkip = 0x1238, kEmitCount = 0x48;
+constexpr int kDoorSpray = 0x11;
+const Check kSprayChecks[] = {
+    {0x308c67, 9, {0x49, 0x63, 0xf0, 0x4c, 0x8b, 0xf2, 0x48, 0x8b, 0xf9}},                    // create: its arguments
+    {0x308c76, 7, {0x48, 0x81, 0xc1, 0x78, 0x11, 0x00, 0x00}},                                // create: emitter ring
+    {0x308cf7, 4, {0x48, 0x6b, 0xce, 0x68}},                                                  // create: definition
+    {0x306122, 13, {0x48, 0x8b, 0x02, 0x44, 0x0f, 0x29, 0x54, 0x24, 0x70, 0x48, 0x89, 0x41, 0x60}},  // spawn: position
+    {0x306216, 8, {0x48, 0x8b, 0xb4, 0x24, 0x38, 0x01, 0x00, 0x00}},                          // spawn: stack arguments
+    {0x308f3e, 7, {0x44, 0x39, 0xb1, 0x88, 0x11, 0x00, 0x00}},                                // manager tick: ring
+    {0x308f73, 4, {0x83, 0x79, 0x48, 0x00}},                                                  // manager tick: empty ones
+    {0x8ce2ef, 3, {0xff, 0x48, 0x08}},                                                        // release
+    {0x8ce327, 5, {0xba, 0x90, 0x00, 0x00, 0x00}},                                            // release: emitter size
+    {0x49d760, 8, {0x41, 0x80, 0xbf, 0x38, 0x12, 0x00, 0x00, 0x00}},                          // the skip flag
+    {0x49d6c0, 6, {0x41, 0xb8, 0x11, 0x00, 0x00, 0x00}},                                      // door spray's type
+};
 // Constants of the game's pressure formulas, by address.
 struct FloatCheck { uintptr_t rva; float v; };
 const FloatCheck kFloats[] = {{0xbb4a88, 8.f}, {0xbb4be8, 60.f}, {0xbb413c, 0.5f}, {0xbb403c, 0.25f},
@@ -125,6 +144,17 @@ const FloatCheck kFloats[] = {{0xbb4a88, 8.f}, {0xbb4be8, 60.f}, {0xbb413c, 0.5f
 using TransferFn = void(__fastcall*)(void*, void*, void*, void*, void*, uint32_t);
 using SeaFn = void(__fastcall*)(void* world, void* out_a, const double* pos, void* out_b, float* height);
 using LocalWaterFn = bool(__fastcall*)(void* local_water, const double* pos, float* height);
+// handle = pointer to {emitter*, int references}; create zeroes *handle and then takes a reference for it.
+using EmitCreateFn = void*(__fastcall*)(void* mgr, uintptr_t* handle, int type);
+using EmitReleaseFn = void(__fastcall*)(uintptr_t* handle);
+using EmitSpawnFn = void(__fastcall*)(void* emitter, const double* pos, const float* vel, const float* box,
+                                      const float* vel_scale, const float* axis, const float* side_a,
+                                      const float* side_b, float size_a, float size_b);
+using MgrTickFn = void(__fastcall*)(void* mgr, void* a2);
+EmitCreateFn g_emit_create = nullptr;
+EmitReleaseFn g_emit_release = nullptr;
+EmitSpawnFn g_emit_spawn = nullptr;
+MgrTickFn g_mgr_tick = nullptr;
 TransferFn g_transfer = nullptr;
 SeaFn g_sea = nullptr;
 LocalWaterFn g_local_water = nullptr;
@@ -144,11 +174,15 @@ bool g_debug = false;
 // sealed again), as if the room had a vent. Off: such a room keeps thin air until something opens it.
 bool g_air_back = true;
 
+// Show the game's door spray where water comes in through a hull hole.
+std::atomic<bool> g_spray{false};
+
 bool g_doors = true, g_breaches = true;
 bool g_shapes = false;      // the voxel -> room map checks passed: use each room's real shape for its water level
 
 std::atomic<bool> g_status_set{false};
 std::atomic<uint32_t> g_swaps{0}, g_faults{0}, g_logged{0}, g_door_looks{0}, g_hole_looks{0};
+std::atomic<uint32_t> g_spray_faults{0}, g_jets_made{0}, g_jets_lost{0};
 
 struct Ring { uintptr_t items; uint32_t cap, head, count; };
 bool read_ring(uintptr_t at, Ring& r, uint32_t max_count) {
@@ -370,6 +404,7 @@ constexpr int kMaxSides = 8;
 
 // What each room has taken in this tick, over all its openings: the fill cap is per room, so a room torn open by
 // twenty holes doesn't fill twenty times as fast as the cap allows. Reset per body per tick (after_transfer).
+thread_local std::vector<std::pair<uintptr_t, int>> t_sprayed;   // leak spray particles per room this tick
 thread_local std::vector<std::pair<uintptr_t, float>> t_taken;
 float& taken(uintptr_t contents) {
     for (auto& e : t_taken) if (e.first == contents) return e.second;
@@ -468,17 +503,18 @@ void log_swap(uintptr_t body, bool hole, const float* dims, float bottom, float 
 // Water from `o` into `c`, the same volume of air from `c` out (into `o` when it's a room).
 // `area` is the opening in m2, `speed` the flow scale (doors: g_speed, damage holes: g_hole_speed). `fixed` is the
 // pre-Space-DLC flow per tick for this opening, `hole` says it's hull damage.
-void swap(uintptr_t body, const float* dims, float area, float speed, float fixed, bool hole, float bottom, float top,
-          Side& c, Side& o) {
+// Returns what came in this tick, in the game's units.
+float swap(uintptr_t body, const float* dims, float area, float speed, float fixed, bool hole, float bottom, float top,
+           Side& c, Side& o) {
     // the water inside can rise this far
     const float limit = g_classic ? o.level : (o.level < top ? o.level : top);
-    if (!(c.level < limit - 0.01f)) return;
+    if (!(c.level < limit - 0.01f)) return 0.f;
     const float base = c.level > bottom ? c.level : bottom;
     const float head = o.level - base;
-    if (!(head > 0.05f)) return;                           // the water must stand clearly over the sill
-    if (c.p > o.p + head * 0.1f + 0.1f) return;            // the room's air is blowing out: nothing comes in
+    if (!(head > 0.05f)) return 0.f;                           // the water must stand clearly over the sill
+    if (c.p > o.p + head * 0.1f + 0.1f) return 0.f;            // the room's air is blowing out: nothing comes in
     const float space = c.f.cap - c.f.liquid;
-    if (!(space > 9.f) || !(c.f.gas > 0.f)) return;
+    if (!(space > 9.f) || !(c.f.gas > 0.f)) return 0.f;
 
     // Two-way flow through one opening is a fraction of a clean one-way orifice flow: `coef` of it. Holes use 0.3 on
     // their face area. Doors use 0.15 on the real opening: about the flow of the 0.3 on the smaller whole-voxel area
@@ -513,7 +549,7 @@ void swap(uintptr_t body, const float* dims, float area, float speed, float fixe
     }
     if (v > room) v = room;
     if (v > space - 8.f) v = space - 8.f;
-    if (!(v > 1e-4f)) return;
+    if (!(v > 1e-4f)) return 0.f;
 
     const float gas_part = v / space;
     float gas_out = 0.f;
@@ -551,6 +587,7 @@ void swap(uintptr_t body, const float* dims, float area, float speed, float fixe
         o.p = pressure(o.f);
         o.wet = o.f.ok && o.f.liquid > 1.f;
     }
+    return v;
 }
 
 bool read_room(uintptr_t body, uintptr_t comp, Side& e) {
@@ -671,6 +708,163 @@ void doors(uintptr_t body, void* world) {
     }
 }
 
+// Which room the body's voxel -> room map has at a voxel, or -1.
+int64_t room_at(uintptr_t body, int x, int y, int z) {
+    if (x < -kTreeSize || y < -kTreeSize || z < -kTreeSize || x >= kTreeSize || y >= kTreeSize || z >= kTreeSize) return -1;
+    const int o = (x >= 0 ? 1 : 0) | (y >= 0 ? 2 : 0) | (z >= 0 ? 4 : 0);
+    int rx = x >= 0 ? x : x + kTreeSize, ry = y >= 0 ? y : y + kTreeSize, rz = z >= 0 ? z : z + kTreeSize;
+    uintptr_t slot = body + kBodyVoxelRoots + 8 * o;
+    for (int size = kTreeSize;; size /= 2) {
+        const uintptr_t node = *reinterpret_cast<const uintptr_t*>(slot);
+        if (!node) return -1;
+        if (size == 1) {
+            const uint32_t* leaf = *reinterpret_cast<const uint32_t* const*>(node);
+            return leaf ? int64_t(*leaf) : -1;
+        }
+        const int half = size / 2;
+        slot = node + (rx >= half ? 8 : 0) + (ry >= half ? 0x10 : 0) + (rz >= half ? 0x20 : 0);
+        if (rx >= half) rx -= half;
+        if (ry >= half) ry -= half;
+        if (rz >= half) rz -= half;
+    }
+}
+
+// One particle of spray to make: where, which way, how hard. The transfer runs on worker threads and the game's
+// particle code has no locks, so the workers only queue these; they are made on the thread that runs the particle
+// manager (mgr_tick_detour).
+struct Jet { double pos[3]; float dir[3], side_a[3], side_b[3]; float speed, size; };
+std::mutex g_jet_lock;
+std::vector<Jet> g_jets;
+constexpr size_t kMaxJets = 400;     // per tick, over all vehicles
+
+uint32_t rnd() {
+    thread_local uint32_t s = 0x9e3779b9u ^ GetCurrentThreadId();
+    s ^= s << 13, s ^= s >> 17, s ^= s << 5;
+    return s;
+}
+
+// Water is coming into room `room` through the hole whose faces on that room's side are listed in `side`: queue spray
+// at some of those faces, pointing into the room. `water` is the level of the water coming in, `area` the hole in m2.
+// `inside` is the water level in the room: below it the water comes in under water and nothing shows. `sprayed` counts
+// the room's particles this tick, over all its holes (many hits on one patch of hull are many holes).
+void spray_hole(uintptr_t body, uintptr_t side, uint32_t room, float water, float inside, const double* m,
+                const float* off, float area, int& sprayed) {
+    Ring items;
+    if (!read_ring(side, items, 100000)) return;
+    float rate = 0.5f + 4.f * area;                        // particles per tick: a one-block hole 0.75, a big one 6
+    if (rate > 6.f) rate = 6.f;
+    int want = int(rate);
+    if (float(rnd() & 0xffff) / 65536.f < rate - float(want)) ++want;
+    if (want > 6 - sprayed) want = 6 - sprayed;
+    if (want <= 0) return;
+    Jet made[6];
+    int n = 0;
+    for (int tries = want * 4; tries > 0 && n < want; --tries) {
+        const uintptr_t item = items.items + 24ull * ((items.head + rnd() % items.count) % items.cap);
+        const uintptr_t rec = *reinterpret_cast<const uintptr_t*>(item);
+        if (!rec) continue;
+        const int32_t* nv = reinterpret_cast<const int32_t*>(item + 8);
+        const int32_t* v = reinterpret_cast<const int32_t*>(rec + 8);
+        int axis = -1;
+        if (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2] != 1) continue;  // a face normal: one of the six directions
+        for (int a = 0; a < 3; ++a) if (nv[a]) axis = a;
+        // Which way is the room from this face? The map says where the room's voxels are.
+        float face = 0.f;   // the face's centre, in voxels along the normal from the record's voxel
+        int into = 0;       // the room is this way along the normal
+        if (room_at(body, v[0] + nv[0], v[1] + nv[1], v[2] + nv[2]) == int64_t(room)) face = 0.5f, into = 1;
+        else if (room_at(body, v[0] - nv[0], v[1] - nv[1], v[2] - nv[2]) == int64_t(room)) face = -0.5f, into = -1;
+        else if (room_at(body, v[0], v[1], v[2]) == int64_t(room)) face = 0.5f, into = -1;
+        else { g_jets_lost.fetch_add(1, std::memory_order_relaxed); continue; }
+        double local[3];
+        for (int a = 0; a < 3; ++a) {
+            float at = float(v[a]) + (a == axis ? face * float(nv[a]) : (float(rnd() & 0xff) / 255.f - 0.5f) * 0.8f);
+            local[a] = double(at * kVoxel - off[a]);
+        }
+        Jet& j = made[n];
+        for (int r = 0; r < 3; ++r)
+            j.pos[r] = m[r] * local[0] + m[4 + r] * local[1] + m[8 + r] * local[2] + m[12 + r];
+        const float depth = water - float(j.pos[1]);
+        if (!(depth > 0.f)) continue;                      // this face is above the water outside: nothing comes in here
+        if (float(j.pos[1]) < inside) continue;            // under the room's own water
+        const int a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
+        const float sign = float(into * nv[axis]);
+        for (int r = 0; r < 3; ++r) {
+            j.dir[r] = float(m[4 * axis + r]) * sign;
+            j.side_a[r] = float(m[4 * a1 + r]);
+            j.side_b[r] = float(m[4 * a2 + r]);
+        }
+        float speed = sqrtf(2.f * 9.81f * (depth < 3.f ? depth : 3.f)) * 0.5f;   // m/s, on top of the spray's own
+        j.speed = speed < 0.3f ? 0.3f : speed;
+        const float size = 0.15f + 0.1f * depth;
+        j.size = size > 0.5f ? 0.5f : size;
+        ++n;
+    }
+    if (!n) return;
+    sprayed += n;
+    std::lock_guard<std::mutex> lock(g_jet_lock);
+    for (int i = 0; i < n && g_jets.size() < kMaxJets; ++i) g_jets.push_back(made[i]);
+}
+
+// On the particle manager's thread, before the manager updates its emitters: make the queued spray.
+uintptr_t g_emit_handle = 0;   // our emitter; only touched on that thread
+void* g_emit_mgr = nullptr;
+std::vector<Jet> g_jets_now;    // that thread's own list
+
+void make_jets(void* mgr) {
+    g_jets_now.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_jet_lock);
+        g_jets_now.swap(g_jets);
+    }
+    if (g_jets_now.empty()) return;
+    if (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(mgr) + kMgrSkip)) return;  // the game skips too
+    if (g_emit_mgr != mgr) {
+        // Another world's manager: these were queued in the world that is gone. Releasing only touches the emitter.
+        if (g_emit_handle) g_emit_release(&g_emit_handle);
+        g_emit_handle = 0, g_emit_mgr = mgr;
+        return;
+    }
+    uintptr_t emitter = g_emit_handle ? *reinterpret_cast<const uintptr_t*>(g_emit_handle) : 0;
+    // The handle counts its holders: 2 = the manager's list and us. Under 2 the manager no longer has the emitter (it
+    // drops one with no particles left, and a manager that is destroyed drops them all, even if the next world's
+    // manager lands on the same address), so nothing would update or draw it. A fresh one is made then, as the door
+    // code does.
+    if (!emitter || *reinterpret_cast<const int32_t*>(g_emit_handle + 8) < 2 ||
+        !*reinterpret_cast<const uint32_t*>(emitter + kEmitCount)) {
+        if (g_emit_handle) g_emit_release(&g_emit_handle);
+        g_emit_handle = 0;
+        g_emit_create(mgr, &g_emit_handle, kDoorSpray);
+        emitter = g_emit_handle ? *reinterpret_cast<const uintptr_t*>(g_emit_handle) : 0;
+        if (!emitter) return;
+    }
+    const float box[3] = {0.f, 0.f, 0.f}, scale = 1.f;
+    for (const Jet& j : g_jets_now) {
+        const float vel[3] = {j.dir[0] * j.speed, j.dir[1] * j.speed, j.dir[2] * j.speed};
+        g_emit_spawn(reinterpret_cast<void*>(emitter), j.pos, vel, box, &scale, j.dir, j.side_a, j.side_b, j.size,
+                     j.size);
+    }
+    const uint32_t before = g_jets_made.fetch_add(uint32_t(g_jets_now.size()));
+    if (before == 0) swlog("leak spray: first particles made");
+    if (g_debug && (before / 3000) != ((before + uint32_t(g_jets_now.size())) / 3000))
+        swlog("leak spray: %u particles so far, %u faces could not be placed", before + uint32_t(g_jets_now.size()),
+              g_jets_lost.load());
+}
+
+void make_jets_guarded(void* mgr) {
+    __try {
+        make_jets(mgr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_emit_handle = 0;
+        if (g_spray_faults.fetch_add(1) + 1 >= 3 && g_spray.exchange(false))
+            swlog("making the leak spray faulted 3 times; the spray is off, flooding carries on");
+    }
+}
+
+void __fastcall mgr_tick_detour(void* mgr, void* a2) {
+    if (g_spray.load(std::memory_order_relaxed) && mgr) make_jets_guarded(mgr);
+    g_mgr_tick(mgr, a2);
+}
+
 void breaches(uintptr_t body, void* world) {
     Ring groups, comps;
     if (!read_ring(body + kBodyGroups, groups, 4096) || !read_ring(body + kBodyComps, comps, 65536)) return;
@@ -721,6 +915,8 @@ void breaches(uintptr_t body, void* world) {
         // whole blast cavity, so its box can reach below the waterline inside the hull while it only meets the sea
         // up on deck; the box alone would then let the sea in through an intact hull.
         float mouth_lo[kMaxSides], mouth_hi[kMaxSides];
+        uintptr_t side_of[kMaxSides] = {};
+        uint32_t room_of[kMaxSides] = {};
         int n = 0;
         bool outside_seen = false, any_room = false;
         for (uint32_t si = 0; si < sides.count; ++si) {
@@ -767,6 +963,7 @@ void breaches(uintptr_t body, void* world) {
                 any_room = true;
             }
             faces[n] = *reinterpret_cast<const uint32_t*>(side + 0x10);
+            side_of[n] = side, room_of[n] = index;
             ++n;
         }
         if (!any_room || n < 2) continue;
@@ -808,8 +1005,15 @@ void breaches(uintptr_t body, void* world) {
                     const float sill = mouth_lo[c] > mouth_lo[o] ? mouth_lo[c] : mouth_lo[o];
                     float lid = mouth_hi[c] < mouth_hi[o] ? mouth_hi[c] : mouth_hi[o];
                     if (lid < sill + 0.05f) lid = sill + 0.05f;
-                    swap(body, dims, area, g_hole_speed, float(faces[o]) * 0.0003f / float(n - 1), true, sill, lid,
-                         s[c], s[o]);
+                    const float from = s[o].level;
+                    const float came = swap(body, dims, area, g_hole_speed, float(faces[o]) * 0.0003f / float(n - 1),
+                                            true, sill, lid, s[c], s[o]);
+                    if (came > 0.f && g_shapes && g_spray.load(std::memory_order_relaxed)) {
+                        int* count = nullptr;
+                        for (auto& e : t_sprayed) if (e.first == s[c].contents) count = &e.second;
+                        if (!count) t_sprayed.emplace_back(s[c].contents, 0), count = &t_sprayed.back().second;
+                        spray_hole(body, side_of[c], room_of[c], from, s[c].level, m, off, area, *count);
+                    }
                 }
         }
     }
@@ -817,6 +1021,7 @@ void breaches(uintptr_t body, void* world) {
 
 void after_transfer(uintptr_t body, void* world) {
     t_taken.clear();
+    t_sprayed.clear();
     __try {
         if (g_doors) doors(body, world);
         if (g_breaches) breaches(body, world);
@@ -846,6 +1051,12 @@ bool install_hook() {
         mod_status("Off: couldn't hook the game's flooding code (see real_flooding.log)");
         swlog("hook at rva %llx failed", static_cast<unsigned long long>(kTransferRva));
         return false;
+    }
+    if (g_spray && !hook_address(game_base() + kMgrTickRva, reinterpret_cast<void*>(&mgr_tick_detour),
+                                 reinterpret_cast<void**>(&g_mgr_tick))) {
+        g_spray = false;
+        swlog("hook at rva %llx failed: no leak spray, flooding carries on",
+              static_cast<unsigned long long>(kMgrTickRva));
     }
     return true;
 }
@@ -909,6 +1120,21 @@ bool setup() {
             g_shapes = false;
             break;
         }
+    bool spray = false;
+    if (swml2::setting(L"flooding", L"leak_spray", v) == SWML_OK && !v.empty()) spray = v[0] == L'1';
+    if (spray && !g_shapes) spray = false, swlog("leak spray needs the room shapes: off");
+    if (spray)
+        for (const Check& c : kSprayChecks)
+            if (memcmp(reinterpret_cast<const void*>(base + c.rva), c.b, c.len) != 0) {
+                swlog("code at rva %llx doesn't match: leak spray off", static_cast<unsigned long long>(c.rva));
+                spray = false;
+                break;
+            }
+    g_emit_create = reinterpret_cast<EmitCreateFn>(base + kEmitCreateRva);
+    g_emit_release = reinterpret_cast<EmitReleaseFn>(base + kEmitReleaseRva);
+    g_emit_spawn = reinterpret_cast<EmitSpawnFn>(base + kEmitSpawnRva);
+    g_spray = spray && g_breaches;
+    swlog("leak spray %d", int(g_spray.load()));
     g_sea = reinterpret_cast<SeaFn>(base + kSeaRva);
     g_local_water = reinterpret_cast<LocalWaterFn>(base + kLocalWaterRva);
     g_ready = true;

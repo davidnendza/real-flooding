@@ -71,6 +71,8 @@ Always:
 - `air_returns`: 1 (default) = a flooded room is topped up with air to normal pressure while its water is pumped out,
   as if it had a vent, until it is dry. 0 = a room that is sealed again keeps thin air until a door or hatch to the outside is opened. This is
   forgotten when the vehicle is saved and loaded again.
+- `leak_spray`: 1 = show a spray of water inside the hull where the sea comes in through a hole from damage, so you
+  can see where a ship is leaking. Off by default: it is new and little tested. It only shows on your own screen.
 - `debug`: 1 = write each swap's numbers to the log. Useful for a bug report, not for play.
 
 Restart the game after changing them.
