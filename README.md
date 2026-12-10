@@ -54,7 +54,11 @@ saves.
 
 ## Settings
 
-`settings.default.ini`, section `[flooding]`. Pick a `preset`:
+Change them in the SWML window's settings for this mod, or in `settings.default.ini`, section `[flooding]`.
+`settings.schema.json` gives the SWML window each setting's type, range and description. The on/off settings
+take 1 or 0 (on, off, true and false work too).
+
+Pick a `preset`:
 
 | Preset | Doors and hatches | Holes from hull damage |
 |---|---|---|
@@ -83,7 +87,7 @@ than 5 s; `vanilla` has no such limit.
   work: they decide whether the sea reaches the opening at all.
 - `speed`, `hole_speed` and `min_fill_seconds` do nothing with this preset.
 
-This preset is new and not tested in game yet.
+Tested in game on 1.15.28: an open door below the waterline and a hull hole.
 
 With `preset=custom`:
 

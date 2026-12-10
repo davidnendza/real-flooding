@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "settings": [
+    {
+      "id": "preset",
+      "section": "flooding",
+      "key": "preset",
+      "type": "enum",
+      "choices": [
+        "balanced",
+        "realistic",
+        "vanilla",
+        "pre_space_dlc",
+        "custom"
+      ],
+      "default": "balanced",
+      "restart": true,
+      "description": "How fast rooms flood:\nbalanced: our tested speeds (default). Doors at about a fifth of the game's rate, hull holes slower still.\nrealistic: hull holes at a true-to-life rate, doors as in balanced.\nvanilla: the game's own speeds.\npre_space_dlc: flooding before the Space DLC. No air pockets, rooms fill to sea level, holes are slow.\ncustom: use speed, hole_speed and min_fill_seconds below."
+    },
+    {
+      "id": "speed",
+      "section": "flooding",
+      "key": "speed",
+      "type": "number",
+      "min": 0.01,
+      "max": 100,
+      "default": 1,
+      "restart": true,
+      "description": "Only with preset custom.\nHow fast doors and hatches let water in.\n1 = balanced, about a fifth of the game's rate.\n0.01 to 100."
+    },
+    {
+      "id": "hole_speed",
+      "section": "flooding",
+      "key": "hole_speed",
+      "type": "number",
+      "min": 0.0001,
+      "max": 100,
+      "default": 0.05,
+      "restart": true,
+      "description": "Only with preset custom.\nHow fast holes from hull damage let water in.\n1 = true to life, 0.05 = balanced.\n0.0001 to 100."
+    },
+    {
+      "id": "min_fill_seconds",
+      "section": "flooding",
+      "key": "min_fill_seconds",
+      "type": "number",
+      "min": 0,
+      "max": 3600,
+      "default": 5,
+      "restart": true,
+      "description": "Only with preset custom.\nA room never fills faster than this many seconds.\n0 = no limit. Up to 3600."
+    },
+    {
+      "id": "doors",
+      "section": "flooding",
+      "key": "doors",
+      "type": "bool",
+      "default": true,
+      "restart": true,
+      "description": "On: the mod sets how fast doors and hatches let water in.\nOff: the game's own speed."
+    },
+    {
+      "id": "hull_holes",
+      "section": "flooding",
+      "key": "hull_holes",
+      "type": "bool",
+      "default": true,
+      "restart": true,
+      "description": "On: the mod sets how fast holes from hull damage let water in,\nand the sea only comes in where a hole meets the outside.\nOff: the game's own holes."
+    },
+    {
+      "id": "door_sill",
+      "section": "flooding",
+      "key": "door_sill",
+      "type": "bool",
+      "default": true,
+      "restart": true,
+      "description": "On: an outside door only takes water once the sea is 5 cm over its real sill,\nso doors at the waterline stay dry in calm water.\nOff: the game's door edges."
+    },
+    {
+      "id": "dry_decks",
+      "section": "flooding",
+      "key": "dry_decks",
+      "type": "bool",
+      "default": true,
+      "restart": true,
+      "description": "On: a door onto a deck the hull keeps the sea off stays dry\nuntil the sea gets over the bulwarks. Railings don't count as walls.\nOff: the sea level at the door decides."
+    },
+    {
+      "id": "air_returns",
+      "section": "flooding",
+      "key": "air_returns",
+      "type": "bool",
+      "default": true,
+      "restart": true,
+      "description": "On: a room being pumped out refills with air, as if it had a vent.\nAlways off with preset pre_space_dlc."
+    },
+    {
+      "id": "leak_spray",
+      "section": "flooding",
+      "key": "leak_spray",
+      "type": "bool",
+      "default": false,
+      "restart": true,
+      "description": "On: show water spraying in where the sea comes through a hull hole.\nNew and little tested."
+    },
+    {
+      "id": "debug",
+      "section": "flooding",
+      "key": "debug",
+      "type": "bool",
+      "default": false,
+      "restart": true,
+      "description": "On: write flooding numbers to the log every few seconds.\nFor bug reports, not for play."
+    }
+  ]
+}

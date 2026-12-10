@@ -1,4 +1,4 @@
-// Real Flooding 0.7.0, for Stormworks 1.15.28 (exe build 0x6b17ced0).
+// Real Flooding 0.7.1, for Stormworks 1.15.28 (exe build 0x6b17ced0).
 //
 // 1.15.28 rewrote the game's flooding (docs/vanilla-1.15.28-flooding.md). Doors and hull holes now share one model:
 // each tick, for every opening and every pair of sides, the game moves liquid and then gas through the opening in
@@ -2354,12 +2354,9 @@ bool setting_number(const wchar_t* name, double lo, double hi, float& out) {
     out = float(d);
     return true;
 }
-bool setting_flag(const wchar_t* name, bool& out) {
-    std::wstring v;
-    if (swml2::setting(L"flooding", name, v) != SWML_OK || v.empty()) return false;
-    out = v[0] == L'1';
-    return true;
-}
+// The flags are schema bools: the SWML 4.9 launcher writes true/false, older launchers and hand edits 1/0.
+// Anything else is logged and keeps the default.
+void setting_flag(const wchar_t* name, bool& out) { out = swml2::boolean(L"flooding", name, out); }
 
 bool setup() {
     g_base = game_base();
