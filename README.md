@@ -1,6 +1,6 @@
 # Real Flooding
 
-**Beta, for Stormworks v1.15.28.** Slows the game's flooding back to Real Flooding's tested speeds, so a hit below
+**For Stormworks v1.15.29.** Sets the game's flooding to Real Flooding's tested speeds, so a hit below
 the waterline leaves time to react. Damage up on deck no longer floods an intact hold below it.
 
 An SWML mod (Stormworks Mod Loader) for Stormworks.
@@ -11,9 +11,11 @@ Stormworks v1.15.28 changed how rooms flood. Water now comes in low and air goes
 hatch or hole, and a room fills up to the top of that opening. Earlier versions of this mod added exactly that. The
 game now does it by itself, so the mod no longer moves any water of its own. It works on top of the game's flooding:
 
-- **Speed.** The game floods fast: doors and hatches at about 5 times and hull holes at about 14 times the speed we
-  tested and liked. The mod makes each opening smaller in the game's own flow, so the water and the air still move
-  the way the game moves them, only slower.
+- **Speed.** The mod sets each opening's speed to the one we tested and liked. On v1.15.28 the game flooded far
+  faster than that (doors about 5 times, hull holes about 14 times). v1.15.29 slowed the game down a lot: its doors
+  and hatches now run at about 1.3 times our speed and its hull holes at about 0.9 times. The mod changes the size of
+  each opening in the game's own flow, so the water and the air still move the way the game moves them. The speeds
+  are the same as with Real Flooding 0.7.1 on v1.15.28.
 - **Fill time.** All its openings together never fill a room faster than `min_fill_seconds` (5 s by default).
 - **Hole mouths.** A blast hole is one hole in the game, however far it reaches. The game lets the sea in as soon as
   the lowest point of that hole is under water. The mod only lets the sea in where the hole really meets the outside,
@@ -62,8 +64,8 @@ Pick a `preset`:
 
 | Preset | Doors and hatches | Holes from hull damage |
 |---|---|---|
-| `balanced` (default) | The tested rate: about a fifth of the game's | About a fourteenth of the game's, so a hit leaves time to react |
-| `realistic` | Same as `balanced` | True to life, a bit faster than the game: one blast hole sinks a single-room hull in seconds |
+| `balanced` (default) | The tested rate: about four fifths of the game's | The tested rate, a little faster than the game's (about 1.1 times) |
+| `realistic` | Same as `balanced` | True to life, about 23 times the game's: one blast hole sinks a single-room hull in seconds |
 | `vanilla` | The game's own rate | The game's own rate |
 | `pre_space_dlc` | The old game's rate, about 2.5 m/s through the opening | The old game's rate: very slow |
 | `custom` | `speed` | `hole_speed` |
@@ -87,7 +89,8 @@ than 5 s; `vanilla` has no such limit.
   work: they decide whether the sea reaches the opening at all.
 - `speed`, `hole_speed` and `min_fill_seconds` do nothing with this preset.
 
-Tested in game on 1.15.28: an open door below the waterline and a hull hole.
+Tested in game on 1.15.28: an open door below the waterline and a hull hole. Not yet tested on 1.15.29 (same
+speeds, worked out from the game code).
 
 With `preset=custom`:
 
@@ -124,9 +127,9 @@ Restart the game after changing them.
 
 ## Game updates
 
-Made for Stormworks v1.15.28 (build PE `0x6b17ced0`). Real Flooding 0.5 and older are for earlier game versions. At
-start the mod checks the game code it relies on and switches itself off if that code has changed. The SWML window
-then shows it as off, and its log says why.
+Made for Stormworks v1.15.29 (build PE `0x6b1c07cc`). Real Flooding 0.7.1 is for v1.15.28 and 0.5 and older for
+earlier game versions. At start the mod checks the game code it relies on and switches itself off if that code has
+changed. The SWML window then shows it as off, and its log says why.
 
 ## Building from source
 

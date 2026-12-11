@@ -1,13 +1,15 @@
-// Real Flooding 0.7.1, for Stormworks 1.15.28 (exe build 0x6b17ced0).
+// Real Flooding 0.7.2, for Stormworks 1.15.29 (exe build 0x6b1c07cc).
 //
 // 1.15.28 rewrote the game's flooding (docs/vanilla-1.15.28-flooding.md). Doors and hull holes now share one model:
 // each tick, for every opening and every pair of sides, the game moves liquid and then gas through the opening in
 // height bands, both ways, by pressure (water in low, air out high). That already does what Real Flooding's old swap
 // was for (air escapes through the opening, rooms fill to its top edge), so the swap is gone. What vanilla lacks, and
 // what this mod now adds on top of the game's own model:
-// - Speed. Vanilla doors pass about 5x and hull holes about 14x what our tested `balanced` preset did. The mod scales
-//   the opening's area in the game's own transfer, so the game's flow, its limits and its air/water balance stay
-//   the game's; only the opening is smaller (or bigger).
+// - Speed. On 1.15.28 vanilla doors passed about 5x and hull holes about 14x what our tested `balanced` preset did;
+//   1.15.29 cut the game's door area to 1/4 and its hole area to 1/16, so vanilla doors now pass about 1.3x and holes
+//   about 0.9x of `balanced`. The mod scales the opening's area in the game's own transfer, so the game's flow, its
+//   limits and its air/water balance stay the game's; only the opening is smaller (or bigger). The presets keep the
+//   same absolute flow as on 1.15.28 (0.5.0's units); only their factor against the game changed.
 // - min_fill_seconds: all openings together never fill a room faster than that.
 // - Hole mouths: a blast cavity is one hole group, and the game takes the sea as standing at the hole whenever it is
 //   above the group box's bottom. The mod narrows each pair's height span to where the cavity really meets both sides
@@ -25,7 +27,8 @@
 // - preset pre_space_dlc (0.7.0): the 2023 game's rules (level-based, slow holes, no air) move the water of door and
 //   hole liquid calls instead of the game's transfer. See "pre_space_dlc" below.
 //
-// Game code used (build 0x6b17ced0, all read from the exe; byte checks below):
+// Game code used (build 0x6b1c07cc, all read from the exe; byte checks below). 1.15.29 kept every address of
+// 1.15.28 (0x6b17ced0); only the two area constants the door and hole code load changed (0x4ee9e2, 0x4fef98).
 // - 0x3753e0 move(State* a, State* b, float bottom, float top, float area, int liquid, float* moved, float*, float*):
 //   the shared transfer. It cuts [bottom, top] at both sides' levels (State +0x18) and runs the band function
 //   0x375270 (-> 0x374ff0) on each part with area per metre = area / (top - bottom); band flow is area x 8.54 x
@@ -56,9 +59,10 @@
 //   mid-height pressure and whether it holds sea or air), the liquid and gas calls of 0x3753e0 and the mixer 0x375910;
 //   the mod only changes them in the two transfer calls. The calls are skipped when area <= 0 or bottom >= top.
 // - Callers (return addresses tell them apart): doors in the weight function 0x4ed7c0 call it at 0x4eee06 (liquid,
-//   returns to 0x4eee0b) and 0x4eee46 (gas, 0x4eee4b) with area w x h x 0.03125 (0x4ee9e2); hull holes in 0x4fef00
-//   call it at 0x4ff166 (liquid, 0x4ff16b) and 0x4ff1a4 (gas, 0x4ff1a9) with area min(face counts) x 0.004
-//   (0x4ff108). Each liquid call is followed by the gas call of the same pair.
+//   returns to 0x4eee0b) and 0x4eee46 (gas, 0x4eee4b) with area w x h x 0.0078125 (0x4ee9e2, constant 0xc794bc;
+//   0.03125 at 0xc795bc on 1.15.28); hull holes in 0x4fef00 call it at 0x4ff166 (liquid, 0x4ff16b) and 0x4ff1a4 (gas,
+//   0x4ff1a9) with area min(face counts) x 0.00025 (0x4fef98 loads it into xmm12 from 0xc79428, applied at 0x4ff10d;
+//   0.004 at 0xc79498 on 1.15.28). Each liquid call is followed by the gas call of the same pair.
 // - State (0x30 bytes): +0 compartment (0 = outside, 0x375ce0 with rbp = 0 from 0x375b4c), +8 contents,
 //   +0x10 surface pressure, +0x14 gas pressure, +0x18 level (outside: the sea, 0x375cd2), +0x1c free space,
 //   +0x28 full. Rooms: 0x374e20 with contents at compartment +0x44 (0x4ff018).
@@ -98,7 +102,7 @@
 #include <vector>
 
 namespace {
-constexpr uint32_t kMadeOnBuild = 0x6b17ced0;
+constexpr uint32_t kMadeOnBuild = 0x6b1c07cc;
 constexpr uintptr_t kMoveRva = 0x3753e0, kBandRva = 0x375270, kGroupRva = 0x4fef00, kBodyRva = 0x4ff2d0;
 constexpr uintptr_t kEndRva = 0x4ed380, kBodyW = 0x6e0;  // after the door job is waited for; rcx = body+0x6e0
 // Return addresses of the four calls of the transfer.
@@ -130,26 +134,29 @@ static_assert(offsetof(State, level) == 0x18 && offsetof(State, full) == 0x28, "
 // Speeds of 0.5.0 against vanilla, from the two formulas (same sqrt of the head in both):
 // - 0.5.0 per tick: speed x coef x area x sqrt(2 x 9.81 x head) x 100 / 60, coef 0.3 for holes on their face area
 //   (faces x 0.0625 m2), 0.15 for doors on the opening's real rectangle.
-// - vanilla per tick: area x 8.54 x 16.6667 x sqrt(0.0289726 x head), area = faces x 0.004 (holes) or
-//   w x h x 0.03125 (doors, w and h the door size cut to whole voxels).
-// Holes: 0.3 x 0.0625 x 4.42945 x 1.66667 / (0.004 x 8.54 x 16.6667 x 0.170213) = 0.138420 / 0.096908 = 1.4284.
-//   Over the game's height bands (scratchpad ratio.py, sea above a 1-face hole's top by 0.25 / 1 / 3 / 10 m) 0.5.0
-//   passed 1.66 / 1.51 / 1.46 / 1.42 times vanilla: 0.5.0 took the head at the sill, the game averages it over the
-//   hole. So `balanced` (hole_speed 0.05) = 0.0714 x vanilla, `realistic` (1) = 1.428 x vanilla.
-constexpr float kHoleFactor = 1.4284f;
-// Doors: 0.15 x 4.42945 x 1.66667 x 0.0625 / (0.03125 x 8.54 x 16.6667 x 0.170213) = 0.069210 / 0.757094 = 0.09141
-//   per unit of R = real area / (w x h x 0.0625). The real side is (w + 0.92) x 0.25 m (door_size 0.73 m for the
-//   3-voxel hatch, w = 2; 1.73 m for the 7-voxel door, h = 6). The 2x2 sliding hatch has R = 2.131, so speed 1 is
-//   0.195 x vanilla (band check: 0.197 / 0.195 / 0.195 / 0.195 for a horizontal hatch at 0.25 / 1 / 3 / 10 m; 0.237 /
-//   0.213 / 0.202 / 0.191 standing in a wall). The 2x6 sliding door has R = 1.684, 0.154 x vanilla (band check
-//   0.207 / 0.184 / 0.169 / 0.148).
-constexpr float kDoorFactor = 0.09141f;
+// - vanilla per tick: area x 8.54 x 16.6667 x sqrt(0.0289726 x head), area = faces x 0.00025 (holes) or
+//   w x h x 0.0078125 (doors, w and h the door size cut to whole voxels). 1.15.28 had 0.004 and 0.03125; both
+//   factors below are the 1.15.28 ones times 16 (holes) and 4 (doors), so every preset's absolute flow is unchanged.
+// Holes: 0.3 x 0.0625 x 4.42945 x 1.66667 / (0.00025 x 8.54 x 16.6667 x 0.170213) = 0.138420 / 0.0060567 = 22.854
+//   (1.4284 on 1.15.28). Over the game's height bands (scratchpad ratio.py, sea above a 1-face hole's top by 0.25 / 1
+//   / 3 / 10 m) 0.5.0 passed 1.66 / 1.51 / 1.46 / 1.42 times the game's flow per unit of area: 0.5.0 took the head
+//   at the sill, the game averages it over the hole. So `balanced` (hole_speed 0.05) = 1.143 x vanilla 1.15.29
+//   (0.0714 x vanilla 1.15.28), `realistic` (1) = 22.85 x vanilla 1.15.29.
+constexpr float kHoleFactor = 22.854f;
+// Doors: 0.15 x 4.42945 x 1.66667 x 0.0625 / (0.0078125 x 8.54 x 16.6667 x 0.170213) = 0.069210 / 0.189274 = 0.36566
+//   (0.09141 on 1.15.28) per unit of R = real area / (w x h x 0.0625). The real side is (w + 0.92) x 0.25 m
+//   (door_size 0.73 m for the 3-voxel hatch, w = 2; 1.73 m for the 7-voxel door, h = 6). The 2x2 sliding hatch has
+//   R = 2.131, so speed 1 is 0.779 x vanilla 1.15.29 (0.195 x vanilla 1.15.28; band check on 1.15.28: 0.197 / 0.195 /
+//   0.195 / 0.195 for a horizontal hatch at 0.25 / 1 / 3 / 10 m, 0.237 / 0.213 / 0.202 / 0.191 standing in a wall,
+//   all x4 now). The 2x6 sliding door has R = 1.684, 0.616 x vanilla 1.15.29 (0.154 x vanilla 1.15.28).
+constexpr float kDoorFactor = 0.36566f;
 // 0.5.0 capped a hole's area at 16 m2 and at the group box's cross-section (in 0.5.0's face area, 0.0625 per face).
-constexpr float kOldFaceArea = 0.0625f, kGameFaceArea = 0.004f, kGameDoorArea = 0.03125f, kMaxOldHoleArea = 16.f;
+// kGameFaceArea / kGameDoorArea turn the game's area back into face counts / w x h (pre_space_dlc, spray, caps).
+constexpr float kOldFaceArea = 0.0625f, kGameFaceArea = 0.00025f, kGameDoorArea = 0.0078125f, kMaxOldHoleArea = 16.f;
 
 struct Check { uintptr_t rva; uint8_t len; uint8_t b[22]; };
-// Bytes we rely on, read from the build 0x6b17ced0 exe. Off the functions' first 16 bytes (hooks go there) and off the
-// spots Physics Fixes patches (see the top of this file).
+// Bytes we rely on, read from the build 0x6b1c07cc exe (all but the two area loads as on 0x6b17ced0). Off the
+// functions' first 16 bytes (hooks go there) and off the spots Physics Fixes patches (see the top of this file).
 const Check kChecks[] = {
     // the transfer 0x3753e0: its arguments, the band call, the accumulator, the limits, *moved
     {0x3753f3, 7, {0x8b, 0xbc, 0x24, 0xd8, 0x00, 0x00, 0x00}},                                 // arg 6 = liquid
@@ -178,7 +185,7 @@ const Check kChecks[] = {
     {0x375ce0, 3, {0x48, 0x89, 0x2e}},
     {0x375cd2, 6, {0xf3, 0x44, 0x0f, 0x11, 0x46, 0x18}},
     // doors: area, the two calls with their phase
-    {0x4ee9e2, 8, {0xf3, 0x0f, 0x59, 0x35, 0xd2, 0xab, 0x78, 0x00}},
+    {0x4ee9e2, 8, {0xf3, 0x0f, 0x59, 0x35, 0xd2, 0xaa, 0x78, 0x00}},   // x 0.0078125 (0xc794bc)
     {0x4eea27, 4, {0xf3, 0x0f, 0x59, 0xf0}},
     {0x4eedf8, 8, {0xc7, 0x44, 0x24, 0x28, 0x01, 0x00, 0x00, 0x00}},
     {0x4eee00, 11, {0xf3, 0x0f, 0x11, 0x74, 0x24, 0x20, 0xe8, 0xd5, 0x65, 0xe8, 0xff}},
@@ -189,7 +196,7 @@ const Check kChecks[] = {
     // holes: 0x4fef00's arguments, face counts, area, the two calls with their phase
     {0x4fef24, 10, {0x49, 0x8b, 0xd8, 0x44, 0x8b, 0x42, 0x10, 0x0f, 0x28, 0xfb}},
     {0x4fef5c, 9, {0xf3, 0x44, 0x0f, 0x10, 0x85, 0x00, 0x01, 0x00, 0x00}},
-    {0x4fef98, 9, {0xf3, 0x44, 0x0f, 0x10, 0x25, 0xf7, 0xa4, 0x77, 0x00}},
+    {0x4fef98, 9, {0xf3, 0x44, 0x0f, 0x10, 0x25, 0x87, 0xa4, 0x77, 0x00}},   // 0.00025 (0xc79428)
     {0x4fefcc, 7, {0x45, 0x8b, 0xa1, 0x38, 0x0f, 0x00, 0x00}},                                 // room count
     {0x4fefdd, 4, {0x41, 0x8b, 0x4d, 0x18}},                                                   // side's room
     {0x4ff000, 7, {0x49, 0x8b, 0x81, 0x28, 0x0f, 0x00, 0x00}},                                 // room ring
@@ -267,7 +274,7 @@ const Check kPreChecks[] = {
     {0x375904, 12, {0xbd, 0x56, 0x37, 0x00, 0xbd, 0x56, 0x37, 0x00, 0xbd, 0x56, 0x37, 0x00}},
 };
 // The 2023 rules (vault note reference-old-flooding-pre-space-dlc, read from the 2023-06-21 exe): a door passes
-// w x h x 15.625 / 60 per tick (w x h its whole-voxel size, = the game's area / 0.03125) times the part of the opening
+// w x h x 15.625 / 60 per tick (w x h its whole-voxel size, = the game's area / 0.0078125) times the part of the opening
 // under the higher water; a hole passes 0.0003 per face on the giving side per tick, split over the group's other sides.
 constexpr float kOldDoorRate = 15.625f / 60.f, kOldFaceRate = 0.0003f;
 
@@ -313,7 +320,7 @@ const Check kSprayChecks[] = {
 };
 // Constants of the game's flow (0x374ff0), room state (0x374e20) and opening areas, by address.
 struct FloatCheck { uintptr_t rva; float v; };
-const FloatCheck kFloats[] = {{0xc795bc, 0.03125f}, {0xc79498, 0.004f},     {0xc7a300, 8.54f},
+const FloatCheck kFloats[] = {{0xc794bc, 0.0078125f}, {0xc79428, 0.00025f},  {0xc7a300, 8.54f},
                               {0xc7a3a0, 16.666666f}, {0xc795ac, 0.0289726257f}, {0xc7a2d8, 8.f},
                               {0xc79608, 0.05f},    {0xc79910, 0.5f},       {0xc7a458, 60.f},
                               {0xc797fc, 0.25f}};
@@ -1671,7 +1678,7 @@ void part_fault(std::atomic<uint32_t>& count, std::atomic<bool>& on, const char*
         swlog("reading the game's state for %s faulted 3 times; %s is off, flooding carries on", what, what);
 }
 
-// 0.5.0's door speed for a door whose game area is `area` (w x h x 0.03125): see kDoorFactor. Small doors (up to 12
+// 0.5.0's door speed for a door whose game area is `area` (w x h x 0.0078125): see kDoorFactor. Small doors (up to 12
 // voxels, the 2x2 hatch and the 2x6 door) are taken as 2 voxels on their short side (1 under 4 voxels), bigger ones
 // as square: the game only passes w x h.
 float door_scale(float area) {
@@ -1692,7 +1699,7 @@ constexpr float kMaxHead = 10.f;   // 0.5.0 took the head as at most 10 m
 // Door edges (0.3.0's helm door fix), only for a door with the sea on one side: doors between two rooms keep the
 // game's edges, as they did in 0.3.0 and 0.6.0. The game passes bottom = lowest frame corner - 0.125, top = highest
 // + 0.125; for an upright door the real sill is the lowest corner + 0.125 and the top the highest corner. The total
-// area stays the game's: it stands for the whole opening (w x h x 0.03125), so a door fully under water passes what it
+// area stays the game's: it stands for the whole opening (w x h x 0.0078125), so a door fully under water passes what it
 // does in vanilla (and door_scale's factors still hold). The area per metre of height is then higher than vanilla's
 // (by span / narrowed span: about 1.25x for a 1.5 m door, 1.6x for an upright hatch), which is the opening's real
 // width; a door only partly under water passes that much more for the same depth over the sill.

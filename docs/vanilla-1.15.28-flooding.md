@@ -256,3 +256,22 @@ A second agent re-read the new exe. The main code claims hold. These points in t
 - **Full-room pass:** x = 0 when the conductance (+0x3c) is not above 0. In the not-full branch +0x30 is rewritten as 0.95 x old +0x34 + gasP. "A full room acts incompressible" is inferred, not read from code.
 
 The recommendation stands: drop the swap, re-base the mod on a 0x3753e0 rate hook only if in-game tests call for it.
+
+## Update: 1.15.29 (build 0x6b1c07cc, 2026-12-11, no release notes)
+
+Same code layout as 1.15.28: every address above and every byte check of Real Flooding still matches, except the two
+instructions that load the opening areas:
+
+| Site | 1.15.28 (0x6b17ced0) | 1.15.29 (0x6b1c07cc) | Effect |
+|---|---|---|---|
+| doors, `mulss xmm6,[rip+..]` at 0x4ee9e2 | 0xc795bc = 0.03125 | 0xc794bc = 0.0078125 | door area w x h x 0.0078125: 1/4 |
+| holes, `movss xmm12,[rip+..]` at 0x4fef98 | 0xc79498 = 0.004 | 0xc79428 = 0.00025 | hole area faces x 0.00025: 1/16 |
+
+The flow per band, the limits, the room and outside states, the door edges and the threads are unchanged, so vanilla
+doors now pass 1/4 and hull holes 1/16 of what they did on 1.15.28. At 1 m head a full 2x2 sliding hatch passes
+about 0.76 units per tick (was 3.03), one hole face about 0.0061 (was 0.097). Both old constants are still in .rdata
+(other code uses them), so a value check alone at the old addresses does not notice the change.
+
+Real Flooding 0.7.2 keeps every preset's absolute flow: kHoleFactor x16 (22.854), kDoorFactor x4 (0.36566),
+kGameFaceArea 0.00025, kGameDoorArea 0.0078125. Against the new vanilla `balanced` is about 0.78x on a 2x2 hatch
+(0.62x on a 2x6 door) and 1.14x on holes; `realistic` holes are about 23x vanilla.

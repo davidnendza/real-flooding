@@ -15,7 +15,7 @@
       ],
       "default": "balanced",
       "restart": true,
-      "description": "How fast rooms flood:\nbalanced: our tested speeds (default). Doors at about a fifth of the game's rate, hull holes slower still.\nrealistic: hull holes at a true-to-life rate, doors as in balanced.\nvanilla: the game's own speeds.\npre_space_dlc: flooding before the Space DLC. No air pockets, rooms fill to sea level, holes are slow.\ncustom: use speed, hole_speed and min_fill_seconds below."
+      "description": "How fast rooms flood:\nbalanced: our tested speeds (default). Doors at about four fifths of the game's rate, hull holes about the game's.\nrealistic: hull holes at a true-to-life rate, doors as in balanced.\nvanilla: the game's own speeds.\npre_space_dlc: flooding before the Space DLC. No air pockets, rooms fill to sea level, holes are slow.\ncustom: use speed, hole_speed and min_fill_seconds below."
     },
     {
       "id": "speed",
@@ -26,7 +26,7 @@
       "max": 100,
       "default": 1,
       "restart": true,
-      "description": "Only with preset custom.\nHow fast doors and hatches let water in.\n1 = balanced, about a fifth of the game's rate.\n0.01 to 100."
+      "description": "Only with preset custom.\nHow fast doors and hatches let water in.\n1 = balanced, about four fifths of the game's rate.\n0.01 to 100."
     },
     {
       "id": "hole_speed",
