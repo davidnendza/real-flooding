@@ -1,6 +1,6 @@
 # Real Flooding
 
-**For Stormworks v1.15.29.** Sets the game's flooding to Real Flooding's tested speeds, so a hit below
+**For Stormworks v1.15.32.** Sets the game's flooding to Real Flooding's tested speeds, so a hit below
 the waterline leaves time to react. Damage up on deck no longer floods an intact hold below it.
 
 An SWML mod (Stormworks Mod Loader) for Stormworks.
@@ -89,7 +89,7 @@ than 5 s; `vanilla` has no such limit.
   work: they decide whether the sea reaches the opening at all.
 - `speed`, `hole_speed` and `min_fill_seconds` do nothing with this preset.
 
-Tested in game on 1.15.28: an open door below the waterline and a hull hole. Not yet tested on 1.15.29 (same
+Tested in game on 1.15.28: an open door below the waterline and a hull hole. Not yet tested on 1.15.29 or 1.15.32 (same
 speeds, worked out from the game code).
 
 With `preset=custom`:
@@ -127,9 +127,9 @@ Restart the game after changing them.
 
 ## Game updates
 
-Made for Stormworks v1.15.29 (build PE `0x6b1c07cc`). Real Flooding 0.7.1 is for v1.15.28 and 0.5 and older for
-earlier game versions. At start the mod checks the game code it relies on and switches itself off if that code has
-changed. The SWML window then shows it as off, and its log says why.
+Made for Stormworks v1.15.32 (build PE `0x6b1d3ac3`). Real Flooding 0.7.2 is for v1.15.29, 0.7.1 for v1.15.28 and 0.5
+and older for earlier game versions. At start the mod checks the game code it relies on and switches itself off if
+that code has changed. The SWML window then shows it as off, and its log says why.
 
 ## Building from source
 
