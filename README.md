@@ -1,6 +1,6 @@
 # Real Flooding
 
-**For Stormworks v1.15.32.** Sets the game's flooding to Real Flooding's tested speeds, so a hit below
+**For Stormworks v1.15.33.** Sets the game's flooding to Real Flooding's tested speeds, so a hit below
 the waterline leaves time to react. Damage up on deck no longer floods an intact hold below it.
 
 An SWML mod (Stormworks Mod Loader) for Stormworks.
@@ -132,7 +132,8 @@ Restart the game after changing them.
 
 ## Game updates
 
-Made for Stormworks v1.15.32 (build PE `0x6b1d3ac3`). Real Flooding 0.7.2 is for v1.15.29, 0.7.1 for v1.15.28 and 0.5
+Made for Stormworks v1.15.33 (build PE `0x6b21ad68`; dedicated server build `0x6b21adec`). Real Flooding 0.7.4 is for
+v1.15.32, 0.7.2 for v1.15.29, 0.7.1 for v1.15.28 and 0.5
 and older for earlier game versions. At start the mod checks the game code it relies on and switches itself off if
 that code has changed. The SWML window then shows it as off, and its log says why.
 

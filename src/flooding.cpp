@@ -1,4 +1,5 @@
-// Real Flooding 0.7.4, for Stormworks 1.15.32 (exe build 0x6b1d3ac3).
+// Real Flooding 0.7.5, for Stormworks 1.15.33 (exe build 0x6b21ad68; dedicated server64.exe 0x6b21adec through
+// server_map.h, without the leak spray).
 //
 // 1.15.28 rewrote the game's flooding (docs/vanilla-1.15.28-flooding.md). Doors and hull holes now share one model:
 // each tick, for every opening and every pair of sides, the game moves liquid and then gas through the opening in
@@ -27,17 +28,18 @@
 // - preset pre_space_dlc (0.7.0): the 2023 game's rules (level-based, slow holes, no air) move the water of door and
 //   hole liquid calls instead of the game's transfer. See "pre_space_dlc" below.
 //
-// Game code used (build 0x6b1d3ac3, all read from the exe; byte checks below). 1.15.32 changed no flooding code or
-// constant of 1.15.29 (0x6b1c07cc) and no field the mod reads; the code moved by +0xf80 (0x34e000..0x376000) to
-// +0x12e0 (0x941da0) and .rdata by +0x1000, so every address below is 1.15.32's. 1.15.29 had kept every address of
-// 1.15.28 (0x6b17ced0) except two area constants.
-// - 0x376360 move(State* a, State* b, float bottom, float top, float area, int liquid, float* moved, float*, float*):
+// Game code used (build 0x6b21ad68, all read from the exe; byte checks below; every address below is this build's).
+// The 2026-12-16 update changed no flooding code, constant or field the mod reads: code moved by +0x19e0..+0x1b60,
+// .rdata by +0x1f00..+0x1f08. Before it, 1.15.32 (0x6b1d3ac3) changed no flooding code or constant of 1.15.29
+// (0x6b1c07cc) either; its code moved by +0xf80 (0x34e000..0x376000) to +0x12e0 (0x941da0) and .rdata by +0x1000.
+// 1.15.29 had kept every address of 1.15.28 (0x6b17ced0) except two area constants.
+// - 0x377d40 move(State* a, State* b, float bottom, float top, float area, int liquid, float* moved, float*, float*):
 //   the shared transfer. It cuts [bottom, top] at both sides' levels (State +0x18) and runs the band function
-//   0x3761f0 (-> 0x375f70) on each part with area per metre = area / (top - bottom); band flow is area x 8.54 x
+//   0x377bd0 (-> 0x375f70) on each part with area per metre = area / (top - bottom); band flow is area x 8.54 x
 //   16.6667 x sqrt(dP) (liquid) or area x 15 x 16.6667 x sqrt(dP / Psrc) (gas). Positive net = a -> b. Then the
-//   limits: half of what equalises (0.5 x max dP / stiffness sum, 0x376564), destination free space, liquid into a
-//   room that isn't full at most 0.25 x its free space (State +0x1c, 0x3765a6), and what the source holds. *moved
-//   (arg 7) gets the signed amount moved (0x3767eb). The raw flow is linear in `area` and every limit comes after it,
+//   limits: half of what equalises (0.5 x max dP / stiffness sum, 0x377f44), destination free space, liquid into a
+//   room that isn't full at most 0.25 x its free space (State +0x1c, 0x377f86), and what the source holds. *moved
+//   (arg 7) gets the signed amount moved (0x3781cb). The raw flow is linear in `area` and every limit comes after it,
 //   so scaling `area` scales the flow and keeps the limits. Rooms' accumulators +0x38 (net) and +0x3c (sum
 //   |flow|/dP) scale with it too, +0x40 (max dP) doesn't. The full-room solve 0x4ef587 computes
 //   x = 0.5 x (net - 0.05 x free) / +0x3c, so its net term is unchanged (a full room still pushes back on its inflow
@@ -47,46 +49,47 @@
 //   would break the net term, and it would mean writing game memory from the transfer.
 // - The mixer 0x376890 that follows each door / hole pair gets the game's full span, not our narrowed one. It
 //   exchanges like with like (no net volume), so a mouth kept dry only mixes composition / oil there.
-// - Threads: a body's door pass (the weight function 0x4ee9c0, which also clears the rooms' accumulators at 0x4ef682)
+// - Threads: a body's door pass (the weight function 0x4ee9c0, which also clears the rooms' accumulators at 0x4f10d2)
 //   is a job on the game's thread pool (vtable 0xbfd720, run 0x4fabc0, queued by 0x51e100, kept at body+0x1458); the
-//   same body's hole pass 0x5004d0 runs on the vehicle thread at the same time. The vehicle thread waits for the job
-//   at 0x5abd8a (0x1853e0 on body+0x1458) and then calls 0x4ee580(body+0x6e0, ...) at 0x5abdbd: that is the first
+//   same body's hole pass 0x501f20 runs on the vehicle thread at the same time. The vehicle thread waits for the job
+//   at 0x5abd8a (0x1853e0 on body+0x1458) and then calls 0x4effd0(body+0x6e0, ...) at 0x5ad80d: that is the first
 //   point where both passes of the body are done. The mod restarts the body's fill budgets and runs air_returns there.
-// - Door edges (0x4ef720..0x4efb35, then 0x4efc0a / 0x4efc41 -> xmm3 / xmm2 at 0x4effdd / 0x4effef): the door's four
+// - Door edges (0x4f1170..0x4efb35, then 0x4f165a / 0x4f1691 -> xmm3 / xmm2 at 0x4f1a2d / 0x4f1a3f): the door's four
 //   corners (door +0x68, +0x74, +0x80, +0x8c, vec3 floats) go through the body matrix (body+0x6e0+0x988.., world y
 //   from +0x990 / +0x9b0 / +0x9d0 / +0x9f0); bottom = min(world y) - 0.125, top = max(world y) + 0.125, then top =
-//   max(top, bottom + 0.1) (doubles 0.125 at 0xc7ace0, 0.1 at 0xc7acb8). The 0.125 is added in world y after the
+//   max(top, bottom + 0.1) (doubles 0.125 at 0xc7cbe0, 0.1 at 0xc7cbb8). The 0.125 is added in world y after the
 //   rotation, so on a tilted boat bottom + 0.25 is still the lowest corner + 0.125 and top - 0.125 the highest corner
 //   (the 0.1 floor never bites: top - bottom >= 0.25). The same bottom / top go to the outside state 0x376a10 (its
-//   mid-height pressure and whether it holds sea or air), the liquid and gas calls of 0x376360 and the mixer 0x376890;
+//   mid-height pressure and whether it holds sea or air), the liquid and gas calls of 0x377d40 and the mixer 0x376890;
 //   the mod only changes them in the two transfer calls. The calls are skipped when area <= 0 or bottom >= top.
 // - Callers (return addresses tell them apart): doors in the weight function 0x4ee9c0 call it at 0x4f0006 (liquid,
-//   returns to 0x4f000b) and 0x4f0046 (gas, 0x4f004b) with area w x h x 0.0078125 (0x4efbe2, constant 0xc7a4bc;
-//   0.03125 on 1.15.28); hull holes in 0x500100 call it at 0x500366 (liquid, 0x50036b) and 0x5003a4 (gas,
-//   0x5003a9) with area min(face counts) x 0.00025 (0x500198 loads it into xmm12 from 0xc7a428, applied at 0x50030d;
+//   returns to 0x4f1a5b) and 0x4f0046 (gas, 0x4f1a9b) with area w x h x 0.0078125 (0x4f1632, constant 0xc7c3bc;
+//   0.03125 on 1.15.28); hull holes in 0x501b50 call it at 0x500366 (liquid, 0x501dbb) and 0x5003a4 (gas,
+//   0x501df9) with area min(face counts) x 0.00025 (0x501be8 loads it into xmm12 from 0xc7c328, applied at 0x50030d;
 //   0.004 on 1.15.28). Each liquid call is followed by the gas call of the same pair.
-// - State (0x30 bytes): +0 compartment (0 = outside, 0x376c60 with rbp = 0 from 0x376acc), +8 contents,
-//   +0x10 surface pressure, +0x14 gas pressure, +0x18 level (outside: the sea, 0x376c52), +0x1c free space,
-//   +0x28 full. Rooms: 0x375da0 with contents at compartment +0x44 (0x500218).
-// - 0x500100(body, group, outside state, float bottom, float top, ...) runs one hole group (called from the body's
-//   hole pass 0x5004d0 at 0x500b1f). Group: ring of sides at +0, voxel box ints at +0x24 / +0x30. Side: ring of
+// - State (0x30 bytes): +0 compartment (0 = outside, 0x378640 with rbp = 0 from 0x3784ac), +8 contents,
+//   +0x10 surface pressure, +0x14 gas pressure, +0x18 level (outside: the sea, 0x378632), +0x1c free space,
+//   +0x28 full. Rooms: 0x377780 with contents at compartment +0x44 (0x501c68).
+// - 0x501b50(body, group, outside state, float bottom, float top, ...) runs one hole group (called from the body's
+//   hole pass 0x501f20 at 0x500b1f). Group: ring of sides at +0, voxel box ints at +0x24 / +0x30. Side: ring of
 //   24-byte face items at +0 (count +0x10 = face count), compartment index +0x18 (index >= body+0xf38 = outside).
 //   Item +0 points at a voxel record whose voxel x, y, z are ints at +8 (read live on the old build, re-checked on
 //   this one only through the box test in hole_context()).
-// - 0x5004d0(body, ...) is the body's hole pass, once per body per tick; the mod runs air_returns after it.
+// - 0x501f20(body, ...) is the body's hole pass, once per body per tick; the mod runs air_returns after it.
 // - Compartments: ring at body+0xf28 (count +0xf38). Contents: capacity +0x08, 13 amounts +0x0c, total +0x40; gas
 //   types 3, 4, 7, 10, 11, 12 (jump table 0x34f0e8).
 //
 // Physics Fixes 0.30.0 on 1.15.28 (its log; the addresses are 1.15.32's): "breach flow" only answers the hole pass's
-// outside query and wave ray from a memo (calls 0x500ad7 = +0x607 and 0x500a47 = +0x577 of 0x5004d0) and "breach
+// outside query and wave ray from a memo (calls 0x500ad7 = +0x607 and 0x500a47 = +0x577 of 0x501f20) and "breach
 // cleanup" patches a check at 0x50053d (+0x6d). No byte check below covers those spots; none of the four transfer
-// calls, 0x376360, 0x3761f0 or 0x500100 is named in its log. A transfer reached through another mod's thunk has a return address we don't know: it
+// calls, 0x377d40, 0x377bd0 or 0x501b50 is named in its log. A transfer reached through another mod's thunk has a return address we don't know: it
 // is passed through untouched and counted ("other" in the debug lines).
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
 #include "sdk.h"
 #include "sdk_v2.hpp"
+#include "server_map.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -104,11 +107,11 @@
 #include <vector>
 
 namespace {
-constexpr uint32_t kMadeOnBuild = 0x6b1d3ac3;
-constexpr uintptr_t kMoveRva = 0x376360, kBandRva = 0x3761f0, kGroupRva = 0x500100, kBodyRva = 0x5004d0;
-constexpr uintptr_t kEndRva = 0x4ee580, kBodyW = 0x6e0;  // after the door job is waited for; rcx = body+0x6e0
+constexpr uint32_t kMadeOnBuild = 0x6b21ad68;
+constexpr uintptr_t kMoveRva = 0x377d40, kBandRva = 0x377bd0, kGroupRva = 0x501b50, kBodyRva = 0x501f20;
+constexpr uintptr_t kEndRva = 0x4effd0, kBodyW = 0x6e0;  // after the door job is waited for; rcx = body+0x6e0
 // Return addresses of the four calls of the transfer.
-constexpr uintptr_t kRetDoorLiquid = 0x4f000b, kRetDoorGas = 0x4f004b, kRetHoleLiquid = 0x50036b, kRetHoleGas = 0x5003a9;
+constexpr uintptr_t kRetDoorLiquid = 0x4f1a5b, kRetDoorGas = 0x4f1a9b, kRetHoleLiquid = 0x501dbb, kRetHoleGas = 0x501df9;
 
 constexpr uintptr_t kBodyShape = 0x6c0, kBodyOffset = 0x6c8, kBodyComps = 0xf28;
 constexpr uintptr_t kShapeMatrix = 0x18;
@@ -157,139 +160,139 @@ constexpr float kDoorFactor = 0.36566f;
 constexpr float kOldFaceArea = 0.0625f, kGameFaceArea = 0.00025f, kGameDoorArea = 0.0078125f, kMaxOldHoleArea = 16.f;
 
 struct Check { uintptr_t rva; uint8_t len; uint8_t b[22]; };
-// Bytes we rely on, read from the build 0x6b1d3ac3 exe (as on 0x6b1c07cc but for rel32, rip and jump-table bytes).
+// Bytes we rely on, read from the build 0x6b21ad68 exe (as on 0x6b1c07cc but for rel32, rip and jump-table bytes).
 // Off the functions' first 16 bytes (hooks go there) and off the spots Physics Fixes patches (see the top of this
 // file).
 const Check kChecks[] = {
-    // the transfer 0x376360: its arguments, the band call, the accumulator, the limits, *moved
-    {0x376373, 7, {0x8b, 0xbc, 0x24, 0xd8, 0x00, 0x00, 0x00}},                                 // arg 6 = liquid
-    {0x37638c, 9, {0xf3, 0x0f, 0x10, 0xbc, 0x24, 0xd0, 0x00, 0x00, 0x00}},                     // arg 5 = area
-    {0x3763a5, 6, {0xf3, 0x44, 0x0f, 0x10, 0x49, 0x18}},                                       // level +0x18
-    {0x3763f9, 5, {0xe8, 0xf2, 0xfd, 0xff, 0xff}},                                             // call 0x3761f0
-    {0x3764c0, 5, {0xf3, 0x0f, 0x58, 0x48, 0x3c}},                                             // room +0x3c
-    {0x376564, 8, {0xf3, 0x0f, 0x59, 0x1d, 0xa4, 0x43, 0x90, 0x00}},                           // x 0.5
-    {0x3765a1, 5, {0xf3, 0x0f, 0x10, 0x43, 0x1c}},                                             // free +0x1c
-    {0x3765a6, 8, {0xf3, 0x0f, 0x59, 0x05, 0x4e, 0x42, 0x90, 0x00}},                           // x 0.25
-    {0x3766ad, 8, {0x48, 0x8b, 0x84, 0x24, 0xe0, 0x00, 0x00, 0x00}},                           // arg 7
-    {0x3767eb, 8, {0xf3, 0x0f, 0x58, 0x00, 0xf3, 0x0f, 0x11, 0x00}},                           // *moved +=
-    // the band function 0x3761f0 / 0x375f70: arguments, accumulator, 8.54
-    {0x37620f, 8, {0x48, 0x8b, 0xb4, 0x24, 0xd0, 0x00, 0x00, 0x00}},
-    {0x37621a, 7, {0x8b, 0xac, 0x24, 0xc8, 0x00, 0x00, 0x00}},
-    {0x376238, 9, {0xf3, 0x0f, 0x10, 0xbc, 0x24, 0xc0, 0x00, 0x00, 0x00}},
-    {0x37608b, 8, {0xf3, 0x0f, 0x59, 0x0d, 0x6d, 0x52, 0x90, 0x00}},
-    {0x376100, 4, {0xf3, 0x0f, 0x58, 0x30}},
-    // room state 0x375da0 (cushion, full flag, gas pressure, level) and the outside state 0x376a10 (+0 = 0, sea)
-    {0x375dfb, 8, {0xf3, 0x0f, 0x59, 0x15, 0x05, 0x48, 0x90, 0x00}},
-    {0x375e06, 8, {0xf3, 0x0f, 0x59, 0x0d, 0x02, 0x4b, 0x90, 0x00}},
-    {0x375e50, 7, {0x0f, 0x93, 0xc0, 0x41, 0x88, 0x42, 0x28}},
-    {0x375e63, 6, {0xf3, 0x41, 0x0f, 0x11, 0x62, 0x14}},
-    {0x375eb0, 6, {0xf3, 0x41, 0x0f, 0x11, 0x42, 0x18}},
-    {0x376acc, 2, {0x33, 0xed}},
-    {0x376c60, 3, {0x48, 0x89, 0x2e}},
-    {0x376c52, 6, {0xf3, 0x44, 0x0f, 0x11, 0x46, 0x18}},
+    // the transfer 0x377d40: its arguments, the band call, the accumulator, the limits, *moved
+    {0x377d53, 7, {0x8b, 0xbc, 0x24, 0xd8, 0x00, 0x00, 0x00}},                                 // arg 6 = liquid
+    {0x377d6c, 9, {0xf3, 0x0f, 0x10, 0xbc, 0x24, 0xd0, 0x00, 0x00, 0x00}},                     // arg 5 = area
+    {0x377d85, 6, {0xf3, 0x44, 0x0f, 0x10, 0x49, 0x18}},                                       // level +0x18
+    {0x377dd9, 5, {0xe8, 0xf2, 0xfd, 0xff, 0xff}},                                             // call 0x377bd0
+    {0x377ea0, 5, {0xf3, 0x0f, 0x58, 0x48, 0x3c}},                                             // room +0x3c
+    {0x377f44, 8, {0xf3, 0x0f, 0x59, 0x1d, 0xc4, 0x48, 0x90, 0x00}},                           // x 0.5
+    {0x377f81, 5, {0xf3, 0x0f, 0x10, 0x43, 0x1c}},                                             // free +0x1c
+    {0x377f86, 8, {0xf3, 0x0f, 0x59, 0x05, 0x6e, 0x47, 0x90, 0x00}},                           // x 0.25
+    {0x37808d, 8, {0x48, 0x8b, 0x84, 0x24, 0xe0, 0x00, 0x00, 0x00}},                           // arg 7
+    {0x3781cb, 8, {0xf3, 0x0f, 0x58, 0x00, 0xf3, 0x0f, 0x11, 0x00}},                           // *moved +=
+    // the band function 0x377bd0 / 0x375f70: arguments, accumulator, 8.54
+    {0x377bef, 8, {0x48, 0x8b, 0xb4, 0x24, 0xd0, 0x00, 0x00, 0x00}},
+    {0x377bfa, 7, {0x8b, 0xac, 0x24, 0xc8, 0x00, 0x00, 0x00}},
+    {0x377c18, 9, {0xf3, 0x0f, 0x10, 0xbc, 0x24, 0xc0, 0x00, 0x00, 0x00}},
+    {0x377a6b, 8, {0xf3, 0x0f, 0x59, 0x0d, 0x95, 0x57, 0x90, 0x00}},
+    {0x377ae0, 4, {0xf3, 0x0f, 0x58, 0x30}},
+    // room state 0x377780 (cushion, full flag, gas pressure, level) and the outside state 0x376a10 (+0 = 0, sea)
+    {0x3777db, 8, {0xf3, 0x0f, 0x59, 0x15, 0x25, 0x4d, 0x90, 0x00}},
+    {0x3777e6, 8, {0xf3, 0x0f, 0x59, 0x0d, 0x22, 0x50, 0x90, 0x00}},
+    {0x377830, 7, {0x0f, 0x93, 0xc0, 0x41, 0x88, 0x42, 0x28}},
+    {0x377843, 6, {0xf3, 0x41, 0x0f, 0x11, 0x62, 0x14}},
+    {0x377890, 6, {0xf3, 0x41, 0x0f, 0x11, 0x42, 0x18}},
+    {0x3784ac, 2, {0x33, 0xed}},
+    {0x378640, 3, {0x48, 0x89, 0x2e}},
+    {0x378632, 6, {0xf3, 0x44, 0x0f, 0x11, 0x46, 0x18}},
     // doors: area, the two calls with their phase
-    {0x4efbe2, 8, {0xf3, 0x0f, 0x59, 0x35, 0xd2, 0xa8, 0x78, 0x00}},   // x 0.0078125 (0xc7a4bc)
-    {0x4efc27, 4, {0xf3, 0x0f, 0x59, 0xf0}},
-    {0x4efff8, 8, {0xc7, 0x44, 0x24, 0x28, 0x01, 0x00, 0x00, 0x00}},
-    {0x4f0000, 11, {0xf3, 0x0f, 0x11, 0x74, 0x24, 0x20, 0xe8, 0x55, 0x63, 0xe8, 0xff}},
-    {0x4f0038, 8, {0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00}},
-    {0x4f0040, 11, {0xf3, 0x0f, 0x11, 0x74, 0x24, 0x20, 0xe8, 0x15, 0x63, 0xe8, 0xff}},
+    {0x4f1632, 8, {0xf3, 0x0f, 0x59, 0x35, 0x82, 0xad, 0x78, 0x00}},   // x 0.0078125 (0xc7c3bc)
+    {0x4f1677, 4, {0xf3, 0x0f, 0x59, 0xf0}},
+    {0x4f1a48, 8, {0xc7, 0x44, 0x24, 0x28, 0x01, 0x00, 0x00, 0x00}},
+    {0x4f1a50, 11, {0xf3, 0x0f, 0x11, 0x74, 0x24, 0x20, 0xe8, 0xe5, 0x62, 0xe8, 0xff}},
+    {0x4f1a88, 8, {0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00}},
+    {0x4f1a90, 11, {0xf3, 0x0f, 0x11, 0x74, 0x24, 0x20, 0xe8, 0xa5, 0x62, 0xe8, 0xff}},
     // the rooms' per-tick pass clears +0x38..+0x40 (the full-room solve, see the top of this file)
-    {0x4ef682, 8, {0x4c, 0x89, 0x5b, 0x38, 0x44, 0x89, 0x5b, 0x40}},
-    // holes: 0x500100's arguments, face counts, area, the two calls with their phase
-    {0x500124, 10, {0x49, 0x8b, 0xd8, 0x44, 0x8b, 0x42, 0x10, 0x0f, 0x28, 0xfb}},
-    {0x50015c, 9, {0xf3, 0x44, 0x0f, 0x10, 0x85, 0x00, 0x01, 0x00, 0x00}},
-    {0x500198, 9, {0xf3, 0x44, 0x0f, 0x10, 0x25, 0x87, 0xa2, 0x77, 0x00}},   // 0.00025 (0xc7a428)
-    {0x5001cc, 7, {0x45, 0x8b, 0xa1, 0x38, 0x0f, 0x00, 0x00}},                                 // room count
-    {0x5001dd, 4, {0x41, 0x8b, 0x4d, 0x18}},                                                   // side's room
-    {0x500200, 7, {0x49, 0x8b, 0x81, 0x28, 0x0f, 0x00, 0x00}},                                 // room ring
-    {0x500218, 13, {0x48, 0x8b, 0x04, 0xd0, 0x48, 0x89, 0x44, 0x24, 0x60, 0x48, 0x83, 0xc0, 0x44}},
-    {0x5002e1, 3, {0x8b, 0x4e, 0x10}},
-    {0x5002e7, 4, {0x41, 0x39, 0x4d, 0x10}},
-    {0x500308, 10, {0xf3, 0x48, 0x0f, 0x2a, 0xf0, 0xf3, 0x41, 0x0f, 0x59, 0xf4}},
-    {0x500358, 8, {0xc7, 0x44, 0x24, 0x28, 0x01, 0x00, 0x00, 0x00}},
-    {0x500360, 11, {0xf3, 0x0f, 0x11, 0x74, 0x24, 0x20, 0xe8, 0xf5, 0x5f, 0xe7, 0xff}},
-    {0x500396, 8, {0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00}},
-    {0x50039e, 11, {0xf3, 0x0f, 0x11, 0x74, 0x24, 0x20, 0xe8, 0xb7, 0x5f, 0xe7, 0xff}},
-    // the body's hole pass 0x5004d0: its arguments, the group call
-    {0x500518, 19, {0x4d, 0x8b, 0xf8, 0x4c, 0x89, 0x44, 0x24, 0x60, 0x48, 0x8b, 0xf2, 0x48, 0x89, 0x54, 0x24, 0x58,
+    {0x4f10d2, 8, {0x4c, 0x89, 0x5b, 0x38, 0x44, 0x89, 0x5b, 0x40}},
+    // holes: 0x501b50's arguments, face counts, area, the two calls with their phase
+    {0x501b74, 10, {0x49, 0x8b, 0xd8, 0x44, 0x8b, 0x42, 0x10, 0x0f, 0x28, 0xfb}},
+    {0x501bac, 9, {0xf3, 0x44, 0x0f, 0x10, 0x85, 0x00, 0x01, 0x00, 0x00}},
+    {0x501be8, 9, {0xf3, 0x44, 0x0f, 0x10, 0x25, 0x37, 0xa7, 0x77, 0x00}},   // 0.00025 (0xc7c328)
+    {0x501c1c, 7, {0x45, 0x8b, 0xa1, 0x38, 0x0f, 0x00, 0x00}},                                 // room count
+    {0x501c2d, 4, {0x41, 0x8b, 0x4d, 0x18}},                                                   // side's room
+    {0x501c50, 7, {0x49, 0x8b, 0x81, 0x28, 0x0f, 0x00, 0x00}},                                 // room ring
+    {0x501c68, 13, {0x48, 0x8b, 0x04, 0xd0, 0x48, 0x89, 0x44, 0x24, 0x60, 0x48, 0x83, 0xc0, 0x44}},
+    {0x501d31, 3, {0x8b, 0x4e, 0x10}},
+    {0x501d37, 4, {0x41, 0x39, 0x4d, 0x10}},
+    {0x501d58, 10, {0xf3, 0x48, 0x0f, 0x2a, 0xf0, 0xf3, 0x41, 0x0f, 0x59, 0xf4}},
+    {0x501da8, 8, {0xc7, 0x44, 0x24, 0x28, 0x01, 0x00, 0x00, 0x00}},
+    {0x501db0, 11, {0xf3, 0x0f, 0x11, 0x74, 0x24, 0x20, 0xe8, 0x85, 0x5f, 0xe7, 0xff}},
+    {0x501de6, 8, {0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00}},
+    {0x501dee, 11, {0xf3, 0x0f, 0x11, 0x74, 0x24, 0x20, 0xe8, 0x47, 0x5f, 0xe7, 0xff}},
+    // the body's hole pass 0x501f20: its arguments, the group call
+    {0x501f68, 19, {0x4d, 0x8b, 0xf8, 0x4c, 0x89, 0x44, 0x24, 0x60, 0x48, 0x8b, 0xf2, 0x48, 0x89, 0x54, 0x24, 0x58,
                     0x4c, 0x8b, 0xe9}},
-    {0x500b14, 16, {0x4c, 0x8d, 0x45, 0x98, 0x48, 0x8b, 0x14, 0xca, 0x49, 0x8b, 0xcd, 0xe8, 0xdc, 0xf5, 0xff, 0xff}},
+    {0x502564, 16, {0x4c, 0x8d, 0x45, 0x98, 0x48, 0x8b, 0x14, 0xca, 0x49, 0x8b, 0xcd, 0xe8, 0xdc, 0xf5, 0xff, 0xff}},
 };
-// Hole mouths: the face items, the body matrix and offset, the group box (0x5004d0 computes the box's world height
+// Hole mouths: the face items, the body matrix and offset, the group box (0x501f20 computes the box's world height
 // from them). If these differ the mouths are off and the game's box is used.
 const Check kMouthChecks[] = {
-    {0x50063d, 13, {0x4c, 0x8d, 0x04, 0x49, 0x48, 0x8d, 0x0c, 0x52, 0x43, 0x0f, 0x10, 0x04, 0xc1}},  // 24-byte items
-    {0x50089f, 7, {0x41, 0x8b, 0x85, 0xd8, 0x01, 0x00, 0x00}},
-    {0x5008e3, 11, {0x49, 0x8b, 0x95, 0xc0, 0x06, 0x00, 0x00, 0x48, 0x83, 0xc2, 0x18}},       // body matrix
-    {0x50091b, 9, {0xf3, 0x41, 0x0f, 0x10, 0xa5, 0xc8, 0x06, 0x00, 0x00}},                    // body offset
-    {0x500936, 5, {0x66, 0x0f, 0x6e, 0x42, 0x24}},                                            // group box
-    {0x50094a, 5, {0x66, 0x0f, 0x6e, 0x4a, 0x28}},
-    {0x50098a, 5, {0x66, 0x0f, 0x6e, 0x4a, 0x30}},
+    {0x50208d, 13, {0x4c, 0x8d, 0x04, 0x49, 0x48, 0x8d, 0x0c, 0x52, 0x43, 0x0f, 0x10, 0x04, 0xc1}},  // 24-byte items
+    {0x5022ef, 7, {0x41, 0x8b, 0x85, 0xd8, 0x01, 0x00, 0x00}},
+    {0x502333, 11, {0x49, 0x8b, 0x95, 0xc0, 0x06, 0x00, 0x00, 0x48, 0x83, 0xc2, 0x18}},       // body matrix
+    {0x50236b, 9, {0xf3, 0x41, 0x0f, 0x10, 0xa5, 0xc8, 0x06, 0x00, 0x00}},                    // body offset
+    {0x502386, 5, {0x66, 0x0f, 0x6e, 0x42, 0x24}},                                            // group box
+    {0x50239a, 5, {0x66, 0x0f, 0x6e, 0x4a, 0x28}},
+    {0x5023da, 5, {0x66, 0x0f, 0x6e, 0x4a, 0x30}},
 };
 // Door edges: the corners -/+ 0.125 (in world y), the 0.1 floor, and that the two transfer calls get them as bottom
 // (xmm2) / top (xmm3). If these differ door_sill is off and doors keep the game's edges.
 const Check kDoorEdgeChecks[] = {
-    {0x4ef7ff, 22, {0x45, 0x0f, 0x28, 0xf7, 0xf2, 0x44, 0x0f, 0x5c, 0x35, 0xd4, 0xb4, 0x78, 0x00, 0xf2, 0x44, 0x0f,
-                    0x58, 0x3d, 0xcb, 0xb4, 0x78, 0x00}},                                      // corner 0 -/+ 0.125
-    {0x4efb1e, 22, {0x41, 0x0f, 0x28, 0xc6, 0xf2, 0x0f, 0x58, 0x05, 0x8e, 0xb1, 0x78, 0x00, 0x66, 0x44, 0x0f, 0x2f,
+    {0x4f124f, 22, {0x45, 0x0f, 0x28, 0xf7, 0xf2, 0x44, 0x0f, 0x5c, 0x35, 0x84, 0xb9, 0x78, 0x00, 0xf2, 0x44, 0x0f,
+                    0x58, 0x3d, 0x7b, 0xb9, 0x78, 0x00}},                                      // corner 0 -/+ 0.125
+    {0x4f156e, 22, {0x41, 0x0f, 0x28, 0xc6, 0xf2, 0x0f, 0x58, 0x05, 0x3e, 0xb6, 0x78, 0x00, 0x66, 0x44, 0x0f, 0x2f,
                     0xe0, 0x77, 0x04, 0x44, 0x0f, 0x28}},                                      // top >= bottom + 0.1
-    {0x4efc0a, 5, {0x66, 0x41, 0x0f, 0x5a, 0xfc}},                                             // top -> float
-    {0x4efc2e, 5, {0xf3, 0x0f, 0x11, 0x7d, 0xa0}},
-    {0x4efc41, 5, {0x66, 0x45, 0x0f, 0x5a, 0xfe}},                                             // bottom -> float
-    {0x4eff9a, 5, {0xf3, 0x44, 0x0f, 0x10, 0x75}},
-    {0x4effdd, 4, {0x41, 0x0f, 0x28, 0xde}},                                                   // xmm3 = top
-    {0x4effef, 4, {0x41, 0x0f, 0x28, 0xd7}},                                                   // xmm2 = bottom
-    {0x4f0010, 4, {0x41, 0x0f, 0x28, 0xde}},                                                   // gas call: top
-    {0x4f0021, 4, {0x41, 0x0f, 0x28, 0xd7}},                                                   // gas call: bottom
+    {0x4f165a, 5, {0x66, 0x41, 0x0f, 0x5a, 0xfc}},                                             // top -> float
+    {0x4f167e, 5, {0xf3, 0x0f, 0x11, 0x7d, 0xa0}},
+    {0x4f1691, 5, {0x66, 0x45, 0x0f, 0x5a, 0xfe}},                                             // bottom -> float
+    {0x4f19ea, 5, {0xf3, 0x44, 0x0f, 0x10, 0x75}},
+    {0x4f1a2d, 4, {0x41, 0x0f, 0x28, 0xde}},                                                   // xmm3 = top
+    {0x4f1a3f, 4, {0x41, 0x0f, 0x28, 0xd7}},                                                   // xmm2 = bottom
+    {0x4f1a60, 4, {0x41, 0x0f, 0x28, 0xde}},                                                   // gas call: top
+    {0x4f1a71, 4, {0x41, 0x0f, 0x28, 0xd7}},                                                   // gas call: bottom
 };
 struct DoubleCheck { uintptr_t rva; double v; };
-const DoubleCheck kDoorEdgeDoubles[] = {{0xc7ace0, 0.125}, {0xc7acb8, 0.10000000149011612}};
+const DoubleCheck kDoorEdgeDoubles[] = {{0xc7cbe0, 0.125}, {0xc7cbb8, 0.10000000149011612}};
 
 // pre_space_dlc (0.7.0): the mod moves the water of door and hole liquid calls itself, the way the game's transfer
-// applies its amount (0x3765e8..0x376822), and then rebuilds both sides' states with the game's 0x375da0 (as 0x376815
+// applies its amount (0x3765e8..0x376822), and then rebuilds both sides' states with the game's 0x377780 (as 0x3781f5
 // does). If these differ the preset falls back to balanced.
-constexpr uintptr_t kStateRva = 0x375da0;
+constexpr uintptr_t kStateRva = 0x377780;
 constexpr uintptr_t kRoomLow = 0x24, kRoomHigh = 0x28;   // compartment: the box's world height range
 constexpr uintptr_t kMixA = 0x44, kMixB = 0x48;          // contents: mixed toward the source by moved / dest capacity
-constexpr uint32_t kOilMask = (1u << 1) | (1u << 2) | (1u << 5);   // kinds the transfer reports in out3 (0x37667d)
+constexpr uint32_t kOilMask = (1u << 1) | (1u << 2) | (1u << 5);   // kinds the transfer reports in out3 (0x37805d)
 const Check kPreChecks[] = {
-    // 0x375da0(State*): only rcx, returns at once for the outside (+0 = 0)
-    {0x375da0, 16, {0x48, 0x83, 0xec, 0x58, 0x4c, 0x8b, 0x19, 0x4c, 0x8b, 0xd1, 0x4d, 0x85, 0xdb, 0x0f, 0x84, 0x31}},
+    // 0x377780(State*): only rcx, returns at once for the outside (+0 = 0)
+    {0x377780, 16, {0x48, 0x83, 0xec, 0x58, 0x4c, 0x8b, 0x19, 0x4c, 0x8b, 0xd1, 0x4d, 0x85, 0xdb, 0x0f, 0x84, 0x31}},
     // level = comp+0x24 + min(1, liquid / cap) x max(0.01, comp+0x28 - comp+0x24)
-    {0x375df2, 6, {0xf3, 0x41, 0x0f, 0x10, 0x43, 0x28}},
-    {0x375e12, 6, {0xf3, 0x41, 0x0f, 0x5c, 0x43, 0x24}},
-    {0x375ea4, 6, {0xf3, 0x41, 0x0f, 0x58, 0x43, 0x24}},
+    {0x3777d2, 6, {0xf3, 0x41, 0x0f, 0x10, 0x43, 0x28}},
+    {0x3777f2, 6, {0xf3, 0x41, 0x0f, 0x5c, 0x43, 0x24}},
+    {0x377884, 6, {0xf3, 0x41, 0x0f, 0x58, 0x43, 0x24}},
     // destination free space = cap (+8) - total (+0x40), skipped for the outside
-    {0x376577, 21, {0x48, 0x83, 0x3b, 0x00, 0x74, 0x43, 0x48, 0x8b, 0x43, 0x08, 0x0f, 0x57, 0xc9, 0xf3, 0x0f, 0x10,
+    {0x377f57, 21, {0x48, 0x83, 0x3b, 0x00, 0x74, 0x43, 0x48, 0x8b, 0x43, 0x08, 0x0f, 0x57, 0xc9, 0xf3, 0x0f, 0x10,
                     0x40, 0x08, 0xf3, 0x0f, 0x5c}},
     // the per-kind loop: phase table, out3 kinds, the +0x44 / +0x48 mix, the two state rebuilds
-    {0x376630, 8, {0x41, 0x8b, 0x8c, 0x96, 0x5c, 0x68, 0x37, 0x00}},
-    {0x37667d, 12, {0xa9, 0xfa, 0xff, 0xff, 0xff, 0x75, 0x09, 0x83, 0xfa, 0x06, 0x74, 0x04}},
-    {0x3767ab, 11, {0xf3, 0x41, 0x0f, 0x10, 0x4a, 0x44, 0xf3, 0x0f, 0x5c, 0x4e, 0x44}},
-    {0x3767c7, 5, {0xf3, 0x0f, 0x58, 0x4e, 0x44}},
-    {0x376815, 10, {0xe8, 0x86, 0xf5, 0xff, 0xff, 0x48, 0x8b, 0xcb, 0xe8, 0x7e}},
+    {0x378010, 8, {0x41, 0x8b, 0x8c, 0x96, 0x3c, 0x82, 0x37, 0x00}},
+    {0x37805d, 12, {0xa9, 0xfa, 0xff, 0xff, 0xff, 0x75, 0x09, 0x83, 0xfa, 0x06, 0x74, 0x04}},
+    {0x37818b, 11, {0xf3, 0x41, 0x0f, 0x10, 0x4a, 0x44, 0xf3, 0x0f, 0x5c, 0x4e, 0x44}},
+    {0x3781a7, 5, {0xf3, 0x0f, 0x58, 0x4e, 0x44}},
+    {0x3781f5, 10, {0xe8, 0x86, 0xf5, 0xff, 0xff, 0x48, 0x8b, 0xcb, 0xe8, 0x7e}},
     // phase per kind (0x376641 liquid, 0x37663d gas): 0 1 2 L, 3 4 G, 5 6 L, 7 G, 8 9 L, 10 11 12 G = kGasMask
-    {0x37685c, 20, {0x41, 0x66, 0x37, 0x00, 0x41, 0x66, 0x37, 0x00, 0x41, 0x66, 0x37, 0x00, 0x3d, 0x66, 0x37, 0x00,
-                    0x3d, 0x66, 0x37, 0x00}},
-    {0x376870, 20, {0x41, 0x66, 0x37, 0x00, 0x41, 0x66, 0x37, 0x00, 0x3d, 0x66, 0x37, 0x00, 0x41, 0x66, 0x37, 0x00,
-                    0x41, 0x66, 0x37, 0x00}},
-    {0x376884, 12, {0x3d, 0x66, 0x37, 0x00, 0x3d, 0x66, 0x37, 0x00, 0x3d, 0x66, 0x37, 0x00}},
+    {0x37823c, 20, {0x21, 0x80, 0x37, 0x00, 0x21, 0x80, 0x37, 0x00, 0x21, 0x80, 0x37, 0x00, 0x1d, 0x80, 0x37, 0x00,
+                    0x1d, 0x80, 0x37, 0x00}},
+    {0x378250, 20, {0x21, 0x80, 0x37, 0x00, 0x21, 0x80, 0x37, 0x00, 0x1d, 0x80, 0x37, 0x00, 0x21, 0x80, 0x37, 0x00,
+                    0x21, 0x80, 0x37, 0x00}},
+    {0x378264, 12, {0x1d, 0x80, 0x37, 0x00, 0x1d, 0x80, 0x37, 0x00, 0x1d, 0x80, 0x37, 0x00}},
 };
 // The 2023 rules (read from the 2023-06-21 exe): a door passes
 // w x h x 15.625 / 60 per tick (w x h its whole-voxel size, = the game's area / 0.0078125) times the part of the opening
 // under the higher water; a hole passes 0.0003 per face on the giving side per tick, split over the group's other sides.
 constexpr float kOldDoorRate = 15.625f / 60.f, kOldFaceRate = 0.0003f;
 
-// End of a body's flooding tick: the vehicle thread waits for the body's door job and then calls 0x4ee580 with
+// End of a body's flooding tick: the vehicle thread waits for the body's door job and then calls 0x4effd0 with
 // rcx = body+0x6e0 (10 integer / pointer arguments, none in xmm). If these differ the budgets fall back to a 50 ms
 // timer and air_returns runs after the hole pass instead.
 const Check kEndChecks[] = {
-    {0x5abc01, 8, {0x48, 0x83, 0xbb, 0x58, 0x14, 0x00, 0x00, 0x00}},                          // skipped without a job
-    {0x5abd83, 19, {0x48, 0x8b, 0x8b, 0x58, 0x14, 0x00, 0x00, 0xe8, 0x51, 0x96, 0xbd, 0xff, 0x48, 0x8d, 0x8b, 0xe0,
+    {0x5ad651, 8, {0x48, 0x83, 0xbb, 0x58, 0x14, 0x00, 0x00, 0x00}},                          // skipped without a job
+    {0x5ad7d3, 19, {0x48, 0x8b, 0x8b, 0x58, 0x14, 0x00, 0x00, 0xe8, 0x01, 0x7c, 0xbd, 0xff, 0x48, 0x8d, 0x8b, 0xe0,
                     0x06, 0x00, 0x00}},                                                        // wait, then rcx = W
-    {0x5abdbd, 5, {0xe8, 0xbe, 0x27, 0xf4, 0xff}},                                             // call 0x4ee580
-    {0x4ee5ae, 6, {0x48, 0x8b, 0xf2, 0x48, 0x8b, 0xf9}},
+    {0x5ad80d, 5, {0xe8, 0xbe, 0x27, 0xf4, 0xff}},                                             // call 0x4effd0
+    {0x4efffe, 6, {0x48, 0x8b, 0xf2, 0x48, 0x8b, 0xf9}},
 };
 // The voxel -> room map, for the leak spray (which side of a face the room is): eight octrees, one per sign octant,
 // 256 voxels wide, root slots at body+0xf48 (the sub-object at body+0x6e0, +0x868). A node is 8 child pointers (+8 for
@@ -297,36 +300,36 @@ const Check kEndChecks[] = {
 constexpr uintptr_t kBodyVoxelRoots = 0x6e0 + 0x868;
 constexpr int kTreeSize = 256;
 const Check kMapChecks[] = {
-    {0x4f1d54, 8, {0xc7, 0x44, 0x24, 0x20, 0x00, 0x01, 0x00, 0x00}},                          // tree size 256
-    {0x4f1da1, 16, {0x48, 0x8d, 0x8b, 0x60, 0x08, 0x00, 0x00, 0x89, 0x54, 0x24, 0x38, 0x48, 0x8d, 0x54, 0x24, 0x40}},
-    {0x4f1dc2, 8, {0x8b, 0x00, 0x3b, 0x83, 0x58, 0x08, 0x00, 0x00}},                          // leaf -> room index
-    {0x94308d, 9, {0x4d, 0x8b, 0x20, 0x4c, 0x8b, 0xea, 0x4d, 0x85, 0xe4}},                    // the tree walk
-    {0x943113, 5, {0xb8, 0x20, 0x00, 0x00, 0x00}},
+    {0x4f37a4, 8, {0xc7, 0x44, 0x24, 0x20, 0x00, 0x01, 0x00, 0x00}},                          // tree size 256
+    {0x4f37f1, 16, {0x48, 0x8d, 0x8b, 0x60, 0x08, 0x00, 0x00, 0x89, 0x54, 0x24, 0x38, 0x48, 0x8d, 0x54, 0x24, 0x40}},
+    {0x4f3812, 8, {0x8b, 0x00, 0x3b, 0x83, 0x58, 0x08, 0x00, 0x00}},                          // leaf -> room index
+    {0x944bed, 9, {0x4d, 0x8b, 0x20, 0x4c, 0x8b, 0xea, 0x4d, 0x85, 0xe4}},                    // the tree walk
+    {0x944c73, 5, {0xb8, 0x20, 0x00, 0x00, 0x00}},
 };
 // Leak spray: the game's own particle code. The door effects
 // make their spray the same way at 0x4fe400..0x4fe5c6. If these differ only the spray is off.
-constexpr uintptr_t kEmitCreateRva = 0x36a260, kEmitSpawnRva = 0x367760, kEmitReleaseRva = 0x9307a0;
-constexpr uintptr_t kMgrTickRva = 0x36a530, kMgrSkip = 0x1238, kEmitCount = 0x48;
+constexpr uintptr_t kEmitCreateRva = 0x36bc40, kEmitSpawnRva = 0x369140, kEmitReleaseRva = 0x932300;
+constexpr uintptr_t kMgrTickRva = 0x36bf10, kMgrSkip = 0x1238, kEmitCount = 0x48;
 constexpr int kDoorSpray = 0x11;
 const Check kSprayChecks[] = {
-    {0x36a277, 9, {0x49, 0x63, 0xf0, 0x4c, 0x8b, 0xf2, 0x48, 0x8b, 0xf9}},                    // create: its arguments
-    {0x36a286, 7, {0x48, 0x81, 0xc1, 0x78, 0x11, 0x00, 0x00}},                                // create: emitter ring
-    {0x36a307, 4, {0x48, 0x6b, 0xce, 0x68}},                                                  // create: definition
-    {0x367792, 13, {0x48, 0x8b, 0x02, 0x44, 0x0f, 0x29, 0x54, 0x24, 0x70, 0x48, 0x89, 0x41, 0x60}},  // spawn: position
-    {0x367886, 8, {0x48, 0x8b, 0xb4, 0x24, 0x38, 0x01, 0x00, 0x00}},                          // spawn: stack arguments
-    {0x36a54e, 7, {0x44, 0x39, 0xb1, 0x88, 0x11, 0x00, 0x00}},                                // manager tick: ring
-    {0x36a583, 4, {0x83, 0x79, 0x48, 0x00}},                                                  // manager tick: empty ones
-    {0x9307bf, 3, {0xff, 0x48, 0x08}},                                                        // release
-    {0x9307f7, 5, {0xba, 0x90, 0x00, 0x00, 0x00}},                                            // release: emitter size
-    {0x4fe4a0, 8, {0x41, 0x80, 0xbf, 0x38, 0x12, 0x00, 0x00, 0x00}},                          // the skip flag
-    {0x4fe413, 6, {0x41, 0xb8, 0x11, 0x00, 0x00, 0x00}},                                      // door spray's type
+    {0x36bc57, 9, {0x49, 0x63, 0xf0, 0x4c, 0x8b, 0xf2, 0x48, 0x8b, 0xf9}},                    // create: its arguments
+    {0x36bc66, 7, {0x48, 0x81, 0xc1, 0x78, 0x11, 0x00, 0x00}},                                // create: emitter ring
+    {0x36bce7, 4, {0x48, 0x6b, 0xce, 0x68}},                                                  // create: definition
+    {0x369172, 13, {0x48, 0x8b, 0x02, 0x44, 0x0f, 0x29, 0x54, 0x24, 0x70, 0x48, 0x89, 0x41, 0x60}},  // spawn: position
+    {0x369266, 8, {0x48, 0x8b, 0xb4, 0x24, 0x38, 0x01, 0x00, 0x00}},                          // spawn: stack arguments
+    {0x36bf2e, 7, {0x44, 0x39, 0xb1, 0x88, 0x11, 0x00, 0x00}},                                // manager tick: ring
+    {0x36bf63, 4, {0x83, 0x79, 0x48, 0x00}},                                                  // manager tick: empty ones
+    {0x93231f, 3, {0xff, 0x48, 0x08}},                                                        // release
+    {0x932357, 5, {0xba, 0x90, 0x00, 0x00, 0x00}},                                            // release: emitter size
+    {0x4ffef0, 8, {0x41, 0x80, 0xbf, 0x38, 0x12, 0x00, 0x00, 0x00}},                          // the skip flag
+    {0x4ffe63, 6, {0x41, 0xb8, 0x11, 0x00, 0x00, 0x00}},                                      // door spray's type
 };
-// Constants of the game's flow (0x375f70), room state (0x375da0) and opening areas, by address.
+// Constants of the game's flow (0x375f70), room state (0x377780) and opening areas, by address.
 struct FloatCheck { uintptr_t rva; float v; };
-const FloatCheck kFloats[] = {{0xc7a4bc, 0.0078125f}, {0xc7a428, 0.00025f},  {0xc7b300, 8.54f},
-                              {0xc7b3a0, 16.666666f}, {0xc7a5ac, 0.0289726257f}, {0xc7b2d8, 8.f},
-                              {0xc7a608, 0.05f},    {0xc7a910, 0.5f},       {0xc7b458, 60.f},
-                              {0xc7a7fc, 0.25f}};
+const FloatCheck kFloats[] = {{0xc7c3bc, 0.0078125f}, {0xc7c328, 0.00025f},  {0xc7d208, 8.54f},
+                              {0xc7d2a8, 16.666666f}, {0xc7c4ac, 0.0289726257f}, {0xc7d1e0, 8.f},
+                              {0xc7c508, 0.05f},    {0xc7c810, 0.5f},       {0xc7d360, 60.f},
+                              {0xc7c6fc, 0.25f}};
 
 using MoveFn = void(__fastcall*)(State* a, State* b, float bottom, float top, float area, int liquid, float* moved,
                                  float* out2, float* out3);
@@ -354,6 +357,22 @@ EmitReleaseFn g_emit_release = nullptr;
 EmitSpawnFn g_emit_spawn = nullptr;
 MgrTickFn g_mgr_tick = nullptr;
 uintptr_t g_base = 0;
+// Running in the dedicated server (server64.exe, build kServerBuild): every address below is the client's and goes
+// through server_map.h, and the byte checks compare against the server's bytes there.
+bool g_server = false;
+// The running exe's rva for a client rva; 0 when the server has none (only the leak spray's).
+uintptr_t rva_here(uintptr_t rva) {
+    if (!g_server) return rva;
+    for (const ServerRva& r : kServerRvas)
+        if (r.client == rva) return r.server;
+    return 0;
+}
+uintptr_t live(uintptr_t rva) {
+    const uintptr_t r = rva_here(rva);
+    return r ? g_base + r : 0;
+}
+uintptr_t g_ret_door_liquid = kRetDoorLiquid, g_ret_door_gas = kRetDoorGas, g_ret_hole_liquid = kRetHoleLiquid,
+          g_ret_hole_gas = kRetHoleGas;
 std::atomic<bool> g_ready{false};
 
 // Settings.
@@ -369,7 +388,7 @@ bool g_doors = true, g_holes = true;
 bool g_door_sill = true;     // 0.3.0's door edges and 5 cm rule (checks passed and door_sill=1)
 std::atomic<bool> g_air_back{true};
 std::atomic<bool> g_mouths{false};  // checks passed and the group hook is in
-bool g_end_hook = false;            // 0x4ee580 hooked: budgets restart per tick, air_returns runs there
+bool g_end_hook = false;            // 0x4effd0 hooked: budgets restart per tick, air_returns runs there
 bool g_map = false;          // the voxel -> room map checks passed (needed by the spray)
 std::atomic<bool> g_spray{false};
 std::atomic<bool> g_dry{false};     // dry_decks: checks passed, the end hook and the room map are in
@@ -422,7 +441,7 @@ Fluid read_fluid(uintptr_t contents) {
     }
     return f;
 }
-// The game's gas pressure of a room (0x375da0): 60 x gas / max(free, cushion), cushion = min(0.5 cap, max(8, 0.05 cap)).
+// The game's gas pressure of a room (0x377780): 60 x gas / max(free, cushion), cushion = min(0.5 cap, max(8, 0.05 cap)).
 float gas_volume(const Fluid& f) {
     const float cushion = fminf(0.5f * f.cap, fmaxf(8.f, 0.05f * f.cap));
     return fmaxf(f.cap - f.liquid, cushion);
@@ -927,25 +946,25 @@ void __fastcall mgr_tick_detour(void* mgr, void* a2) {
 // door, the way door_sill's 5 cm rule keeps it out: water inside can still run out over the sill, air is left alone.
 //
 // Walls are the room builder's sealing faces, built once at load from the blocks' buoyancy surfaces (the builder
-// 0x4ea920 gets W = body+0x6e0 at 0x50b872 / 0x50b880). So the flood treats as a wall exactly what seals a room:
+// 0x4ea920 gets W = body+0x6e0 at 0x50d2c2 / 0x50d2d0). So the flood treats as a wall exactly what seals a room:
 // blocks and windows do, railings don't. The grid is cleared only at build start (0x4e8219) and in body teardown
-// (0x4fcad5); the game's debug drawer 0x4e5120 reads it at run time.
+// (0x4fe525); the game's debug drawer 0x4e5120 reads it at run time.
 // - W+0x630: ring of every face record (0x20 bytes: +0 u64 mask of face types, +0x10 int3 cell); W+0x618 / +0x624:
 //   int3 min / max of their cells (all written in the face insert 0x4e3db0).
-// - Face type t: 0 +x, 1 -x, 2 +y (up), 3 -y, 4 +z, 5 -z (0x352fc0); 6..29 quarter squares with normal (t - 6) % 6;
+// - Face type t: 0 +x, 1 -x, 2 +y (up), 3 -y, 4 +z, 5 -z (0x3549a0); 6..29 quarter squares with normal (t - 6) % 6;
 //   30..57 slopes. 0x4e4440 puts each face in both cells it separates ((cell, t) and (cell + dir(t), opposite(t))),
 //   so bit d in cell c closes the square between c and c + dir(d). Closed = the full square or all four quarters
 //   (0x356a00 splits a square into quarters when a quarter joins it). Slopes count as open: only ever wetter.
-// - W+0x6a8 / roots W+0x6b0: the same kind of tree with only door faces (0x4e411d). Faces of a door item that has a
+// - W+0x6a8 / roots W+0x6b0: the same kind of tree with only door faces (0x4e5b6d). Faces of a door item that has a
 //   room stay walls; other door faces (a gate in a bulwark) are opened.
 // - Hull damage isn't in the grid: every hole group's box (ring body+0x1c8, ints +0x24 / +0x30, read by the hole
-//   pass at 0x500adc) is opened, 2 voxels wider. A destroyed block that is no room's wall may make no hole group: a
+//   pass at 0x50252c) is opened, 2 voxels wider. A destroyed block that is no room's wall may make no hole group: a
 //   shot-away bulwark can still count as a wall until the vehicle is reloaded.
 // - Doors: ring W+0x830; item +0x48 / +0x50 rooms (pointers into the body's room ring, null = outside), +0x58 group
 //   (+0x7a open; +0x79 with a partner at +0x70 takes the partner's room: skipped), corners +0x68 / +0x74 / +0x80 /
 //   +0x8c vec3 floats = 0.25 x voxel; world y = m1 x + m5 y + m9 z + m13 from W+0x988 (+0x990 / +0x9b0 / +0x9d0 /
 //   +0x9f0), as the door pass computes its edges.
-// At the end of a body's tick (0x4ee580, vehicle thread, after its door job and hole pass) the mod copies the grid
+// At the end of a body's tick (0x4effd0, vehicle thread, after its door job and hole pass) the mod copies the grid
 // into its own bytes once per body (again when faces, doors, rooms or hole groups change), finds each sea door's
 // outside cells (next to its door faces; the voxel -> room map says which side is the room), and a min-max flood in
 // world height from those cells to the grid's edge gives the rim. Heights only need the body's up row (m1, m5, m9);
@@ -968,48 +987,48 @@ constexpr int kMaxViews = 16;                                         // publish
 bool older_than(uint64_t now, uint64_t a, uint64_t ms) { return now > a && now - a > ms; }
 constexpr float kRimMargin = 0.05f;
 const Check kDryChecks[] = {
-    {0x50b872, 7, {0x48, 0x8d, 0x8f, 0xe0, 0x06, 0x00, 0x00}},                                // builder: rcx = W
-    {0x50b880, 5, {0xe8, 0x9b, 0xf0, 0xfd, 0xff}},                                             // call 0x4ea920
-    {0x4e3deb, 7, {0x4c, 0x8d, 0x81, 0x68, 0x06, 0x00, 0x00}},                                // face roots W+0x668
-    {0x4e3e5d, 8, {0xc7, 0x44, 0x24, 0x20, 0x00, 0x02, 0x00, 0x00}},                          // 512 wide
-    {0x4e3e6d, 7, {0x49, 0x8d, 0x8f, 0x60, 0x06, 0x00, 0x00}},
-    {0x4e3e8e, 9, {0xf2, 0x41, 0x0f, 0x11, 0x87, 0x18, 0x06, 0x00, 0x00}},                    // box min
-    {0x4e3ea1, 9, {0xf2, 0x41, 0x0f, 0x11, 0x87, 0x24, 0x06, 0x00, 0x00}},                    // box max
-    {0x4e3ec7, 15, {0xf2, 0x0f, 0x10, 0x06, 0xf2, 0x0f, 0x11, 0x40, 0x10, 0x8b, 0x46, 0x08, 0x89, 0x43, 0x18}},  // cell
-    {0x4e3ef1, 7, {0x49, 0x8d, 0xbf, 0x30, 0x06, 0x00, 0x00}},                                // record ring
-    {0x4e3fd0, 10, {0x48, 0x8b, 0x03, 0x48, 0x0f, 0xab, 0xc8, 0x48, 0x89, 0x03}},             // mask +0
-    {0x4e411d, 7, {0x4d, 0x8d, 0x87, 0xb0, 0x06, 0x00, 0x00}},                                // door face roots
-    {0x4e41e7, 10, {0x48, 0x8b, 0x03, 0x4c, 0x0f, 0xab, 0xe0, 0x48, 0x89, 0x03}},
-    {0x4e4683, 5, {0xe8, 0x28, 0xf7, 0xff, 0xff}},                                             // front and back faces
-    {0x4e4712, 5, {0xe8, 0x99, 0xf6, 0xff, 0xff}},
-    {0x4e4746, 5, {0xe8, 0x65, 0xf6, 0xff, 0xff}},
-    {0x4e47d5, 5, {0xe8, 0xd6, 0xf5, 0xff, 0xff}},
-    {0x356a54, 6, {0x48, 0x0d, 0x40, 0x10, 0x04, 0x01}},                                       // quarters
-    {0x352fc0, 6, {0x48, 0x63, 0x01, 0x83, 0xf8, 0x39}},                                       // type -> normal
-    {0x353250, 18, {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5}},
-    {0x353262, 12, {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5}},
-    {0x3531e8, 12, {0xe9, 0x2f, 0x35, 0x00, 0xf9, 0x2f, 0x35, 0x00, 0xd5, 0x31, 0x35, 0x00}},
-    {0x3531f4, 12, {0x09, 0x30, 0x35, 0x00, 0x1b, 0x30, 0x35, 0x00, 0x2b, 0x30, 0x35, 0x00}},
-    {0x4fcad5, 12, {0x48, 0x8d, 0x8b, 0xe0, 0x06, 0x00, 0x00, 0xe8, 0x2f, 0x70, 0xfe, 0xff}}, // teardown clears it
-    {0x94309c, 16, {0x8b, 0x84, 0x24, 0xa0, 0x00, 0x00, 0x00, 0x83, 0xf8, 0x01, 0x75, 0x0d, 0x49, 0x8b, 0x04, 0x24}},
-    {0x4ef6c1, 7, {0x48, 0x8b, 0x86, 0x30, 0x08, 0x00, 0x00}},                                // door ring
-    {0x4ef712, 8, {0x48, 0x8b, 0x47, 0x58, 0x80, 0x78, 0x7a, 0x00}},                          // group, open
-    {0x4ef720, 8, {0xf2, 0x0f, 0x10, 0x8e, 0xd0, 0x09, 0x00, 0x00}},                          // m9
-    {0x4ef734, 9, {0xf2, 0x44, 0x0f, 0x10, 0xa6, 0xb0, 0x09, 0x00, 0x00}},                    // m5
-    {0x4ef741, 6, {0xf3, 0x44, 0x0f, 0x10, 0x5f, 0x68}},                                       // corner 0
-    {0x4ef791, 5, {0xf3, 0x0f, 0x10, 0x67, 0x74}},                                             // corner 1
-    {0x4ef94a, 8, {0xf3, 0x0f, 0x10, 0xa7, 0x80, 0x00, 0x00, 0x00}},                          // corner 2
-    {0x4efa3b, 8, {0xf3, 0x0f, 0x10, 0xa7, 0x8c, 0x00, 0x00, 0x00}},                          // corner 3
-    {0x4ef239, 7, {0x48, 0x8b, 0x86, 0x48, 0x08, 0x00, 0x00}},                                // room ring W+0x848
-    {0x4ef79a, 8, {0xf2, 0x0f, 0x59, 0x86, 0x90, 0x09, 0x00, 0x00}},                          // m1
-    {0x4ef7ef, 9, {0xf2, 0x44, 0x0f, 0x58, 0xbe, 0xf0, 0x09, 0x00, 0x00}},                    // m13
-    {0x4efb3d, 4, {0x48, 0x8b, 0x5f, 0x48}},                                                   // rooms
-    {0x4efb4b, 4, {0x48, 0x8b, 0x7f, 0x50}},
-    {0x4efba9, 4, {0x80, 0x78, 0x79, 0x00}},                                                   // partner
-    {0x4efbaf, 4, {0x48, 0x8b, 0x48, 0x70}},
-    {0x500adc, 7, {0x41, 0x8b, 0x85, 0xd4, 0x01, 0x00, 0x00}},                                // hole group ring
-    {0x500ae8, 7, {0x41, 0xf7, 0xb5, 0xd0, 0x01, 0x00, 0x00}},
-    {0x500af1, 7, {0x49, 0x8b, 0x95, 0xc8, 0x01, 0x00, 0x00}},
+    {0x50d2c2, 7, {0x48, 0x8d, 0x8f, 0xe0, 0x06, 0x00, 0x00}},                                // builder: rcx = W
+    {0x50d2d0, 5, {0xe8, 0x9b, 0xf0, 0xfd, 0xff}},                                             // call 0x4ea920
+    {0x4e583b, 7, {0x4c, 0x8d, 0x81, 0x68, 0x06, 0x00, 0x00}},                                // face roots W+0x668
+    {0x4e58ad, 8, {0xc7, 0x44, 0x24, 0x20, 0x00, 0x02, 0x00, 0x00}},                          // 512 wide
+    {0x4e58bd, 7, {0x49, 0x8d, 0x8f, 0x60, 0x06, 0x00, 0x00}},
+    {0x4e58de, 9, {0xf2, 0x41, 0x0f, 0x11, 0x87, 0x18, 0x06, 0x00, 0x00}},                    // box min
+    {0x4e58f1, 9, {0xf2, 0x41, 0x0f, 0x11, 0x87, 0x24, 0x06, 0x00, 0x00}},                    // box max
+    {0x4e5917, 15, {0xf2, 0x0f, 0x10, 0x06, 0xf2, 0x0f, 0x11, 0x40, 0x10, 0x8b, 0x46, 0x08, 0x89, 0x43, 0x18}},  // cell
+    {0x4e5941, 7, {0x49, 0x8d, 0xbf, 0x30, 0x06, 0x00, 0x00}},                                // record ring
+    {0x4e5a20, 10, {0x48, 0x8b, 0x03, 0x48, 0x0f, 0xab, 0xc8, 0x48, 0x89, 0x03}},             // mask +0
+    {0x4e5b6d, 7, {0x4d, 0x8d, 0x87, 0xb0, 0x06, 0x00, 0x00}},                                // door face roots
+    {0x4e5c37, 10, {0x48, 0x8b, 0x03, 0x4c, 0x0f, 0xab, 0xe0, 0x48, 0x89, 0x03}},
+    {0x4e60d3, 5, {0xe8, 0x28, 0xf7, 0xff, 0xff}},                                             // front and back faces
+    {0x4e6162, 5, {0xe8, 0x99, 0xf6, 0xff, 0xff}},
+    {0x4e6196, 5, {0xe8, 0x65, 0xf6, 0xff, 0xff}},
+    {0x4e6225, 5, {0xe8, 0xd6, 0xf5, 0xff, 0xff}},
+    {0x358434, 6, {0x48, 0x0d, 0x40, 0x10, 0x04, 0x01}},                                       // quarters
+    {0x3549a0, 6, {0x48, 0x63, 0x01, 0x83, 0xf8, 0x39}},                                       // type -> normal
+    {0x354c30, 18, {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5}},
+    {0x354c42, 12, {0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5}},
+    {0x354bc8, 12, {0xc9, 0x49, 0x35, 0x00, 0xd9, 0x49, 0x35, 0x00, 0xb5, 0x4b, 0x35, 0x00}},
+    {0x354bd4, 12, {0xe9, 0x49, 0x35, 0x00, 0xfb, 0x49, 0x35, 0x00, 0x0b, 0x4a, 0x35, 0x00}},
+    {0x4fe525, 12, {0x48, 0x8d, 0x8b, 0xe0, 0x06, 0x00, 0x00, 0xe8, 0x2f, 0x70, 0xfe, 0xff}}, // teardown clears it
+    {0x944bfc, 16, {0x8b, 0x84, 0x24, 0xa0, 0x00, 0x00, 0x00, 0x83, 0xf8, 0x01, 0x75, 0x0d, 0x49, 0x8b, 0x04, 0x24}},
+    {0x4f1111, 7, {0x48, 0x8b, 0x86, 0x30, 0x08, 0x00, 0x00}},                                // door ring
+    {0x4f1162, 8, {0x48, 0x8b, 0x47, 0x58, 0x80, 0x78, 0x7a, 0x00}},                          // group, open
+    {0x4f1170, 8, {0xf2, 0x0f, 0x10, 0x8e, 0xd0, 0x09, 0x00, 0x00}},                          // m9
+    {0x4f1184, 9, {0xf2, 0x44, 0x0f, 0x10, 0xa6, 0xb0, 0x09, 0x00, 0x00}},                    // m5
+    {0x4f1191, 6, {0xf3, 0x44, 0x0f, 0x10, 0x5f, 0x68}},                                       // corner 0
+    {0x4f11e1, 5, {0xf3, 0x0f, 0x10, 0x67, 0x74}},                                             // corner 1
+    {0x4f139a, 8, {0xf3, 0x0f, 0x10, 0xa7, 0x80, 0x00, 0x00, 0x00}},                          // corner 2
+    {0x4f148b, 8, {0xf3, 0x0f, 0x10, 0xa7, 0x8c, 0x00, 0x00, 0x00}},                          // corner 3
+    {0x4f0c89, 7, {0x48, 0x8b, 0x86, 0x48, 0x08, 0x00, 0x00}},                                // room ring W+0x848
+    {0x4f11ea, 8, {0xf2, 0x0f, 0x59, 0x86, 0x90, 0x09, 0x00, 0x00}},                          // m1
+    {0x4f123f, 9, {0xf2, 0x44, 0x0f, 0x58, 0xbe, 0xf0, 0x09, 0x00, 0x00}},                    // m13
+    {0x4f158d, 4, {0x48, 0x8b, 0x5f, 0x48}},                                                   // rooms
+    {0x4f159b, 4, {0x48, 0x8b, 0x7f, 0x50}},
+    {0x4f15f9, 4, {0x80, 0x78, 0x79, 0x00}},                                                   // partner
+    {0x4f15ff, 4, {0x48, 0x8b, 0x48, 0x70}},
+    {0x50252c, 7, {0x41, 0x8b, 0x85, 0xd4, 0x01, 0x00, 0x00}},                                // hole group ring
+    {0x502538, 7, {0x41, 0xf7, 0xb5, 0xd0, 0x01, 0x00, 0x00}},
+    {0x502541, 7, {0x49, 0x8b, 0x95, 0xc8, 0x01, 0x00, 0x00}},
 };
 
 // Game memory, read under guards into plain structs (no C++ objects in the guarded frames).
@@ -1316,7 +1335,7 @@ bool dry_build(uintptr_t body, BodyDry& bd, const DryKey& key, const HoleBox* bo
     uint32_t nr = 0;
     if (!rooms_guarded(body, rooms.data(), 65536, nr)) return false;
     // Sea doors: exactly one room, and not one whose room the game takes from a partner door. A partner door can
-    // still make a sea call for its own room (0x4efba9: the partner's room is null) with its own edges, so it is
+    // still make a sea call for its own room (0x4f15f9: the partner's room is null) with its own edges, so it is
     // published as kDeckPartner: a call matching it is left to the game rather than borrowing another door's rim.
     std::vector<SeaDoor> sea;
     bool any_sea = false;
@@ -1888,7 +1907,7 @@ void prepare(Call& c, State* a, State* b, int liquid) {
         const float head = fmaxf(a->level, b->level) - l1;
         if (!g_vanilla && head > kMaxHead) factor = sqrtf(kMaxHead / head);
         if (g_min_fill_s > 0.f) {
-            // What the game will move before its own limits, from its own band function on the same cuts as 0x376360.
+            // What the game will move before its own limits, from its own band function on the same cuts as 0x377d40.
             const float scaled = c.area * c.scale * factor * c.edge_factor, per_m = scaled / (c.top - c.bottom);
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
             g_band(a, b, c.bottom, l1, per_m, 1, acc);
@@ -1935,7 +1954,7 @@ void prepare(Call& c, State* a, State* b, int liquid) {
 //   gas call for the same pair still runs, unscaled, and can only move air: nothing here reads pressure.)
 // Amounts move the way the game's transfer applies them: each liquid kind in proportion to the giver's mix, totals
 // summed again, the taker's +0x44 / +0x48 mixed toward the giver's by moved / taker capacity, *moved / out2 / out3 as
-// the game fills them, and both states rebuilt with 0x375da0. The game's per-room accumulators (+0x38..+0x40, the
+// the game fills them, and both states rebuilt with 0x377780. The game's per-room accumulators (+0x38..+0x40, the
 // full-room solve) are left alone: nothing in this preset uses that pressure.
 struct PreSide {
     float* amount;
@@ -2040,7 +2059,7 @@ bool pre_move(const Call& c, State* a, State* b, float* moved, float* out2, floa
     }
     pre_sum(s.contents);
     pre_sum(d.contents);
-    // The taker's +0x44 / +0x48 move toward the giver's (0x3767ab).
+    // The taker's +0x44 / +0x48 move toward the giver's (0x37818b).
     float* sm = reinterpret_cast<float*>(s.contents);
     float* dm = reinterpret_cast<float*>(d.contents);
     const float frac = d.cap > 0.f ? fminf(1.f, done / d.cap) : 1.f;
@@ -2165,8 +2184,8 @@ __declspec(noinline) void __fastcall move_detour(State* a, State* b, float botto
         return;
     }
     Kind kind = Kind::other;
-    if (ret == kRetDoorLiquid || ret == kRetDoorGas) kind = Kind::door;
-    else if (ret == kRetHoleLiquid || ret == kRetHoleGas) kind = Kind::hole;
+    if (ret == g_ret_door_liquid || ret == g_ret_door_gas) kind = Kind::door;
+    else if (ret == g_ret_hole_liquid || ret == g_ret_hole_gas) kind = Kind::hole;
     Call c = make_call(kind, bottom, top, area);
     count_call(kind);
     if (liquid) t_flooded = 0;
@@ -2273,7 +2292,7 @@ void __fastcall body_detour(void* body, void* a2, void* a3, void* world, void* a
     if (!g_end_hook && g_ready.load(std::memory_order_relaxed) && g_air_back.load(std::memory_order_relaxed) && body)
         body_tick_done(reinterpret_cast<uintptr_t>(body));
 }
-// 0x4ee580(body+0x6e0, ...): the body's door job has been waited for and its hole pass is done.
+// 0x4effd0(body+0x6e0, ...): the body's door job has been waited for and its hole pass is done.
 // dry_tick only reads game memory through its own guards; this one is for the mod's own mistakes. A fault here may
 // leave a body's bytes half built, so dry_decks switches off for good.
 void dry_tick_guarded(uintptr_t body) {
@@ -2294,11 +2313,25 @@ void __fastcall end_detour(void* w, void* a2, void* a3, void* a4, void* a5, void
 }
 
 bool checks_pass(const Check* list, size_t n, const char* what) {
-    for (size_t i = 0; i < n; ++i)
-        if (memcmp(reinterpret_cast<const void*>(g_base + list[i].rva), list[i].b, list[i].len) != 0) {
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* want = list[i].b;
+        uintptr_t at = list[i].rva;
+        if (g_server) {
+            const ServerCheck* s = nullptr;
+            for (const ServerCheck& c : kServerChecks)
+                if (c.client == list[i].rva && c.len == list[i].len) s = &c;
+            if (!s) {
+                swlog("code at rva %llx has no server counterpart: %s", static_cast<unsigned long long>(list[i].rva), what);
+                return false;
+            }
+            want = s->b, at = rva_here(list[i].rva);
+            if (!at) return false;
+        }
+        if (memcmp(reinterpret_cast<const void*>(g_base + at), want, list[i].len) != 0) {
             swlog("code at rva %llx doesn't match: %s", static_cast<unsigned long long>(list[i].rva), what);
             return false;
         }
+    }
     return true;
 }
 template <size_t N> bool checks_pass(const Check (&list)[N], const char* what) { return checks_pass(list, N, what); }
@@ -2319,33 +2352,33 @@ bool install_hook() {
             g_end_hook = checks_pass(kEndChecks, "no end-of-tick hook: fill budgets restart by a 50 ms timer, air "
                                                  "returns run after the hole pass");
     }
-    if (!hook_address(g_base + kMoveRva, reinterpret_cast<void*>(&move_detour), reinterpret_cast<void**>(&g_move))) {
+    if (!hook_address(live(kMoveRva), reinterpret_cast<void*>(&move_detour), reinterpret_cast<void**>(&g_move))) {
         g_ready = false;
         mod_status("Off: couldn't hook the game's flooding code (see real_flooding.log)");
         swlog("hook at rva %llx failed", static_cast<unsigned long long>(kMoveRva));
         return false;
     }
     if (g_holes && g_mouths &&
-        !hook_address(g_base + kGroupRva, reinterpret_cast<void*>(&group_detour), reinterpret_cast<void**>(&g_group))) {
+        !hook_address(live(kGroupRva), reinterpret_cast<void*>(&group_detour), reinterpret_cast<void**>(&g_group))) {
         g_mouths = false, g_spray = false;
         swlog("hook at rva %llx failed: no hole mouths or leak spray, the speeds carry on",
               static_cast<unsigned long long>(kGroupRva));
     }
     if (g_end_hook &&
-        !hook_address(g_base + kEndRva, reinterpret_cast<void*>(&end_detour), reinterpret_cast<void**>(&g_end))) {
+        !hook_address(live(kEndRva), reinterpret_cast<void*>(&end_detour), reinterpret_cast<void**>(&g_end))) {
         g_end_hook = false;
         g_dry = false;
         swlog("hook at rva %llx failed: fill budgets restart by a 50 ms timer, air returns run after the hole pass, "
               "no dry decks", static_cast<unsigned long long>(kEndRva));
     }
     if (((g_air_back && !g_end_hook) || g_spray) &&
-        !hook_address(g_base + kBodyRva, reinterpret_cast<void*>(&body_detour), reinterpret_cast<void**>(&g_body))) {
+        !hook_address(live(kBodyRva), reinterpret_cast<void*>(&body_detour), reinterpret_cast<void**>(&g_body))) {
         if (!g_end_hook) g_air_back = false;
         g_spray = false;
         swlog("hook at rva %llx failed: no leak spray%s, the speeds carry on", static_cast<unsigned long long>(kBodyRva),
               g_end_hook ? "" : " or air returns");
     }
-    if (g_spray && !hook_address(g_base + kMgrTickRva, reinterpret_cast<void*>(&mgr_tick_detour),
+    if (g_spray && !hook_address(live(kMgrTickRva), reinterpret_cast<void*>(&mgr_tick_detour),
                                  reinterpret_cast<void**>(&g_mgr_tick))) {
         g_spray = false;
         swlog("hook at rva %llx failed: no leak spray, flooding carries on",
@@ -2376,10 +2409,20 @@ bool setup() {
     QueryPerformanceFrequency(&f);
     g_qpf = f.QuadPart > 0 ? f.QuadPart : 1;
     swlog("game build %08x (made on %08x)", game_build(), kMadeOnBuild);
+    if (dedicated_server()) {
+        if (game_build() != kServerBuild) {
+            swlog("dedicated server build %08x: this version knows only server build %08x: off", game_build(), kServerBuild);
+            return mod_status("Off: this dedicated server's game version isn't the one Real Flooding was made for"), true;
+        }
+        g_server = true;
+        g_ret_door_liquid = rva_here(kRetDoorLiquid), g_ret_door_gas = rva_here(kRetDoorGas);
+        g_ret_hole_liquid = rva_here(kRetHoleLiquid), g_ret_hole_gas = rva_here(kRetHoleGas);
+        swlog("dedicated server: using the server addresses (%zu), no leak spray", std::size(kServerRvas));
+    }
     const char* off = "Off: this game version's flooding code isn't the one Real Flooding 0.7 was made for (see real_flooding.log)";
     if (!checks_pass(kChecks, "off")) return mod_status("%s", off), true;
     for (const FloatCheck& c : kFloats)
-        if (*reinterpret_cast<const float*>(g_base + c.rva) != c.v) {
+        if (*reinterpret_cast<const float*>(live(c.rva)) != c.v) {
             swlog("constant at rva %llx isn't %g: off", static_cast<unsigned long long>(c.rva), double(c.v));
             return mod_status("%s", off), true;
         }
@@ -2394,8 +2437,8 @@ bool setup() {
             setting_number(L"min_fill_seconds", 0.0, 3600.0, g_min_fill_s);
         } else if (v == L"pre_space_dlc") {
             bool ok = checks_pass(kPreChecks, "pre_space_dlc can't run on this game version, using balanced");
-            constexpr uintptr_t kLevelSpanRva = 0xc7a4e4;   // 0.01
-            if (ok && *reinterpret_cast<const float*>(g_base + kLevelSpanRva) != 0.01f) {
+            constexpr uintptr_t kLevelSpanRva = 0xc7c3e4;   // 0.01
+            if (ok && *reinterpret_cast<const float*>(live(kLevelSpanRva)) != 0.01f) {
                 swlog("constant at rva %llx isn't 0.01: pre_space_dlc can't run on this game version, using balanced",
                       static_cast<unsigned long long>(kLevelSpanRva));
                 ok = false;
@@ -2419,7 +2462,7 @@ bool setup() {
     setting_flag(L"door_sill", g_door_sill);
     if (g_door_sill && !checks_pass(kDoorEdgeChecks, "door_sill off, doors keep the game's edges")) g_door_sill = false;
     for (const DoubleCheck& c : kDoorEdgeDoubles)
-        if (g_door_sill && *reinterpret_cast<const double*>(g_base + c.rva) != c.v) {
+        if (g_door_sill && *reinterpret_cast<const double*>(live(c.rva)) != c.v) {
             swlog("constant at rva %llx isn't %g: door_sill off, doors keep the game's edges",
                   static_cast<unsigned long long>(c.rva), c.v);
             g_door_sill = false;
@@ -2441,12 +2484,13 @@ bool setup() {
     bool spray = false;
     setting_flag(L"leak_spray", spray);
     if (spray && !(g_mouths && g_map)) spray = false, swlog("leak spray needs the hole mouths and the room map: off");
+    if (spray && g_server) spray = false, swlog("leak spray: not on a dedicated server (nothing to draw it): off");
     if (spray && !checks_pass(kSprayChecks, "leak spray off")) spray = false;
-    g_emit_create = reinterpret_cast<EmitCreateFn>(g_base + kEmitCreateRva);
-    g_emit_release = reinterpret_cast<EmitReleaseFn>(g_base + kEmitReleaseRva);
-    g_emit_spawn = reinterpret_cast<EmitSpawnFn>(g_base + kEmitSpawnRva);
-    g_band = reinterpret_cast<BandFn>(g_base + kBandRva);
-    g_state = reinterpret_cast<StateFn>(g_base + kStateRva);
+    g_emit_create = reinterpret_cast<EmitCreateFn>(live(kEmitCreateRva));
+    g_emit_release = reinterpret_cast<EmitReleaseFn>(live(kEmitReleaseRva));
+    g_emit_spawn = reinterpret_cast<EmitSpawnFn>(live(kEmitSpawnRva));
+    g_band = reinterpret_cast<BandFn>(live(kBandRva));
+    g_state = reinterpret_cast<StateFn>(live(kStateRva));
     g_spray = spray && g_holes;
     g_ready = true;
     if (g_pre) {
