@@ -1,4 +1,4 @@
-// Real Flooding 0.7.3, for Stormworks 1.15.32 (exe build 0x6b1d3ac3).
+// Real Flooding 0.7.4, for Stormworks 1.15.32 (exe build 0x6b1d3ac3).
 //
 // 1.15.28 rewrote the game's flooding (docs/vanilla-1.15.28-flooding.md). Doors and hull holes now share one model:
 // each tick, for every opening and every pair of sides, the game moves liquid and then gas through the opening in
@@ -140,7 +140,7 @@ static_assert(offsetof(State, level) == 0x18 && offsetof(State, full) == 0x28, "
 //   w x h x 0.0078125 (doors, w and h the door size cut to whole voxels). 1.15.28 had 0.004 and 0.03125; both
 //   factors below are the 1.15.28 ones times 16 (holes) and 4 (doors), so every preset's absolute flow is unchanged.
 // Holes: 0.3 x 0.0625 x 4.42945 x 1.66667 / (0.00025 x 8.54 x 16.6667 x 0.170213) = 0.138420 / 0.0060567 = 22.854
-//   (1.4284 on 1.15.28). Over the game's height bands (scratchpad ratio.py, sea above a 1-face hole's top by 0.25 / 1
+//   (1.4284 on 1.15.28). Over the game's height bands (sea above a 1-face hole's top by 0.25 / 1
 //   / 3 / 10 m) 0.5.0 passed 1.66 / 1.51 / 1.46 / 1.42 times the game's flow per unit of area: 0.5.0 took the head
 //   at the sill, the game averages it over the hole. So `balanced` (hole_speed 0.05) = 1.143 x vanilla 1.15.29
 //   (0.0714 x vanilla 1.15.28), `realistic` (1) = 22.85 x vanilla 1.15.29.
@@ -276,7 +276,7 @@ const Check kPreChecks[] = {
                     0x41, 0x66, 0x37, 0x00}},
     {0x376884, 12, {0x3d, 0x66, 0x37, 0x00, 0x3d, 0x66, 0x37, 0x00, 0x3d, 0x66, 0x37, 0x00}},
 };
-// The 2023 rules (vault note reference-old-flooding-pre-space-dlc, read from the 2023-06-21 exe): a door passes
+// The 2023 rules (read from the 2023-06-21 exe): a door passes
 // w x h x 15.625 / 60 per tick (w x h its whole-voxel size, = the game's area / 0.0078125) times the part of the opening
 // under the higher water; a hole passes 0.0003 per face on the giving side per tick, split over the group's other sides.
 constexpr float kOldDoorRate = 15.625f / 60.f, kOldFaceRate = 0.0003f;
@@ -303,7 +303,7 @@ const Check kMapChecks[] = {
     {0x94308d, 9, {0x4d, 0x8b, 0x20, 0x4c, 0x8b, 0xea, 0x4d, 0x85, 0xe4}},                    // the tree walk
     {0x943113, 5, {0xb8, 0x20, 0x00, 0x00, 0x00}},
 };
-// Leak spray: the game's own particle code (vault note reference-leak-visuals-particles-damage-draw). The door effects
+// Leak spray: the game's own particle code. The door effects
 // make their spray the same way at 0x4fe400..0x4fe5c6. If these differ only the spray is off.
 constexpr uintptr_t kEmitCreateRva = 0x36a260, kEmitSpawnRva = 0x367760, kEmitReleaseRva = 0x9307a0;
 constexpr uintptr_t kMgrTickRva = 0x36a530, kMgrSkip = 0x1238, kEmitCount = 0x48;
@@ -393,14 +393,16 @@ uintptr_t ring_at(const Ring& r, uint32_t i) {
 
 // Exception filter for every guard: a stale pointer can land on another thread's stack guard page. Touching it
 // clears the guard, and that thread would later die instead of growing its stack, so the guard is put back first.
+// A stack guard page is a read/write page, so only PAGE_READWRITE pages are re-armed, always as exactly
+// PAGE_READWRITE | PAGE_GUARD.
 int seh_filter(const EXCEPTION_POINTERS* ep) {
     const EXCEPTION_RECORD* r = ep ? ep->ExceptionRecord : nullptr;
     if (r && r->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION && r->NumberParameters >= 2) {
         void* at = reinterpret_cast<void*>(r->ExceptionInformation[1]);
         MEMORY_BASIC_INFORMATION mi;
         DWORD old;
-        if (VirtualQuery(at, &mi, sizeof mi) && !(mi.Protect & PAGE_GUARD))
-            VirtualProtect(at, 1, mi.Protect | PAGE_GUARD, &old);
+        if (VirtualQuery(at, &mi, sizeof mi) && !(mi.Protect & PAGE_GUARD) && (mi.Protect & 0xff) == PAGE_READWRITE)
+            VirtualProtect(at, 1, PAGE_READWRITE | PAGE_GUARD, &old);
     }
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -917,7 +919,7 @@ void __fastcall mgr_tick_detour(void* mgr, void* a2) {
 }
 
 // ---- dry decks (0.6.2) ----
-// The game has no "the hull keeps the sea off this deck" state (vault note reference-no-dry-deck-state): a door onto
+// The game has no "the hull keeps the sea off this deck" state: a door onto
 // an open deck behind bulwarks gets the sea level at the door as its outside, so waves over its sill flood the room
 // while the sea is still well under the bulwark top. The mod works out, per sea door, how high the sea must stand to
 // reach the door's outside at all: the rim, the lowest height over which water can get from beyond the body to the
@@ -1921,7 +1923,7 @@ void prepare(Call& c, State* a, State* b, int liquid) {
 }
 
 // ---- pre_space_dlc: the 2023 rules in place of the game's liquid transfer ----
-// Level-based, no pressure, no air (vault note reference-old-flooding-pre-space-dlc):
+// Level-based, no pressure, no air (the 2023-06-21 exe's rules):
 // - The side whose water stands higher gives, if its water is over the opening's bottom (the sill, or a hole's mouth).
 // - Doors: w x h x 15.625 / 60 per tick, times the part of the opening under the higher water.
 // - Holes: 0.0003 per tick per face on the giving side, split over the group's other sides.
@@ -2002,9 +2004,9 @@ bool pre_move(const Call& c, State* a, State* b, float* moved, float* out2, floa
         amt = fminf(amt, 0.5f * (hi - lo) / (1.f / s.per_m + 1.f / d.per_m));   // half of what evens the levels
         amt = fminf(amt, (hi - c.bottom) * s.per_m);                             // not below the sill
     } else if (dst->comp) {
-        if (hi < d.high) amt = fminf(amt, 0.5f * (hi - lo) * d.per_m);           // half way to the sea level (0x3ca851)
+        if (hi < d.high) amt = fminf(amt, 0.5f * (hi - lo) * d.per_m);           // half way to the sea level (2023 exe: 0x3ca851)
     } else {
-        amt = fminf(amt, 0.5f * (hi - fmaxf(lo, c.bottom)) * s.per_m);           // half way down to the sea or the sill (0x3caa22)
+        amt = fminf(amt, 0.5f * (hi - fmaxf(lo, c.bottom)) * s.per_m);           // half way down to the sea or the sill (2023 exe: 0x3caa22)
     }
     if (!(amt > 1e-7f)) return true;
     // The liquid kinds, in proportion to the giver's mix (as 0x37664a).
@@ -2191,8 +2193,8 @@ __declspec(noinline) void __fastcall move_detour(State* a, State* b, float botto
         c = make_call(kind, bottom, top, area), act = false;
     }
     if (act && liquid) {
-        (c.kind == Kind::door ? g_stats.door_scale_bits : g_stats.hole_scale_bits).store(fbits(c.scale),
-                                                                                        std::memory_order_relaxed);
+        (c.kind == Kind::door ? g_stats.door_scale_bits : g_stats.hole_scale_bits)
+            .store(fbits(c.scale), std::memory_order_relaxed);
     }
     const float before = moved ? *moved : 0.f;
     // Area 0 (the fill cap is used up): the game would move nothing (acc[0] = 0 exits at 0x37646c before any write),
@@ -2392,8 +2394,10 @@ bool setup() {
             setting_number(L"min_fill_seconds", 0.0, 3600.0, g_min_fill_s);
         } else if (v == L"pre_space_dlc") {
             bool ok = checks_pass(kPreChecks, "pre_space_dlc can't run on this game version, using balanced");
-            if (ok && *reinterpret_cast<const float*>(g_base + 0xc7a4e4) != 0.01f) {
-                swlog("constant at rva c794e4 isn't 0.01: pre_space_dlc can't run on this game version, using balanced");
+            constexpr uintptr_t kLevelSpanRva = 0xc7a4e4;   // 0.01
+            if (ok && *reinterpret_cast<const float*>(g_base + kLevelSpanRva) != 0.01f) {
+                swlog("constant at rva %llx isn't 0.01: pre_space_dlc can't run on this game version, using balanced",
+                      static_cast<unsigned long long>(kLevelSpanRva));
                 ok = false;
             }
             if (ok) g_preset = "pre_space_dlc", g_pre = true, g_min_fill_s = 0.f;

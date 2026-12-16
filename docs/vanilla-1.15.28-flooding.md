@@ -1,6 +1,6 @@
 # Stormworks 1.15.28 flooding vs Real Flooding
 
-Old exe: build 0x6b0b0b98 (`C:/code/Stormworks/random_idk/stormworks64.exe`). New exe: build 0x6b17ced0 (Steam install).
+Old exe: build 0x6b0b0b98. New exe: build 0x6b17ced0 (Steam install).
 All of this comes from reading the exes. None of it is tested in game.
 **[code]** means I read it in the disassembly. **[inferred]** means I worked it out from the code or from arithmetic.
 

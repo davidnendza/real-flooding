@@ -9,7 +9,9 @@ An SWML mod (Stormworks Mod Loader) for Stormworks.
 
 Stormworks v1.15.28 changed how rooms flood. Water now comes in low and air goes out high through the same door,
 hatch or hole, and a room fills up to the top of that opening. Earlier versions of this mod added exactly that. The
-game now does it by itself, so the mod no longer moves any water of its own. It works on top of the game's flooding:
+game now does it by itself, so the mod works on top of the game's flooding and leaves moving the water to the game.
+Two exceptions: the `pre_space_dlc` preset moves door and hole water itself, by the old rules, and air returns tops
+up a draining room's air. On top of the game's flooding the mod adds:
 
 - **Speed.** The mod sets each opening's speed to the one we tested and liked. On v1.15.28 the game flooded far
   faster than that (doors about 5 times, hull holes about 14 times). v1.15.29 slowed the game down a lot: its doors
@@ -43,12 +45,15 @@ game now does it by itself, so the mod no longer moves any water of its own. It 
   vehicle is loaded again (only damage that makes a hole in a room's hull is seen at once).
 - Dry decks take the sea's height at the door. In big waves a crest can come over a low part of the bulwark
   further along while the sea at the door is lower, and the deck still counts as dry.
-- Multiplayer is untested.
+- Multiplayer: only the host needs the mod (it is marked `multiplayer=host` in `mod.ini`). Multiplayer is still
+  untested.
 - Too slow or too fast? Pick another `preset` in the settings, or `custom` to set the speeds yourself.
 
 ## Install
 
-Download `real_flooding-<version>.zip` from the [releases](https://github.com/davidnendza/real-flooding/releases).
+Install it from the **Community** tab of the SWML launcher, then start the game through SWML.
+
+Or download `real_flooding-<version>.zip` from the [releases](https://github.com/davidnendza/real-flooding/releases).
 In the SWML window click **Add Mods...** and pick the zip, then start the game through SWML.
 
 It runs alongside Physics Fixes. Turn the mod off and the normal game behaviour is back; nothing is written into your
@@ -133,7 +138,7 @@ that code has changed. The SWML window then shows it as off, and its log says wh
 
 ## Building from source
 
-- `src/flooding.cpp`: the mod (C++, built against the [SWML](https://github.com/kiVts/swml) SDK 4.9.0 or later).
+- `src/flooding.cpp`: the mod (C++, built against the [SWML](https://github.com/kiVts/swml) SDK 4.9.1 or later).
 - `docs/vanilla-1.15.28-flooding.md`: how the game floods rooms since v1.15.28.
 - `build.bat`: set `SWML_SDK_DIR` to the SDK folder and `VCVARS` to your `vcvars64.bat`; needs CMake and Ninja.
 - `tools/package.py`: builds the release zip in `dist/` (`--install` also installs it locally).
@@ -144,4 +149,4 @@ Its log is `real_flooding.log` in `%LOCALAPPDATA%\swml\logs\mods`, or use **Open
 
 ## Licence
 
-All rights reserved; you may download and run the official, unmodified releases. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
