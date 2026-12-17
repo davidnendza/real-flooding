@@ -1,5 +1,6 @@
-// Real Flooding 0.7.5, for Stormworks 1.15.33 (exe build 0x6b21ad68; dedicated server64.exe 0x6b21adec through
-// server_map.h, without the leak spray).
+// Real Flooding 0.8.0, made on Stormworks 1.15.33 (exe build 0x6b21ad68; the dedicated server64.exe runs it too,
+// without the leak spray). Every game address below is 0x6b21ad68's: at start game_addrs.h finds each one on the
+// running build, client or server, and the byte checks are compared there (addr_find.h).
 //
 // 1.15.28 rewrote the game's flooding (docs/vanilla-1.15.28-flooding.md). Doors and hull holes now share one model:
 // each tick, for every opening and every pair of sides, the game moves liquid and then gas through the opening in
@@ -89,7 +90,7 @@
 #include "log.h"
 #include "sdk.h"
 #include "sdk_v2.hpp"
-#include "server_map.h"
+#include "game_addrs.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -107,7 +108,6 @@
 #include <vector>
 
 namespace {
-constexpr uint32_t kMadeOnBuild = 0x6b21ad68;
 constexpr uintptr_t kMoveRva = 0x377d40, kBandRva = 0x377bd0, kGroupRva = 0x501b50, kBodyRva = 0x501f20;
 constexpr uintptr_t kEndRva = 0x4effd0, kBodyW = 0x6e0;  // after the door job is waited for; rcx = body+0x6e0
 // Return addresses of the four calls of the transfer.
@@ -357,19 +357,15 @@ EmitReleaseFn g_emit_release = nullptr;
 EmitSpawnFn g_emit_spawn = nullptr;
 MgrTickFn g_mgr_tick = nullptr;
 uintptr_t g_base = 0;
-// Running in the dedicated server (server64.exe, build kServerBuild): every address below is the client's and goes
-// through server_map.h, and the byte checks compare against the server's bytes there.
+// Running in the dedicated server (server64.exe): no leak spray.
 bool g_server = false;
-// The running exe's rva for a client rva; 0 when the server has none (only the leak spray's).
-uintptr_t rva_here(uintptr_t rva) {
-    if (!g_server) return rva;
-    for (const ServerRva& r : kServerRvas)
-        if (r.client == rva) return r.server;
-    return 0;
-}
-uintptr_t live(uintptr_t rva) {
-    const uintptr_t r = rva_here(rva);
-    return r ? g_base + r : 0;
+// The running build's rva / address for a 0x6b21ad68 rva; 0 when game_addrs.h didn't find it.
+uintptr_t rva_here(uintptr_t rva) { return addr_find::here(uint32_t(rva)); }
+uintptr_t live(uintptr_t rva) { return addr_find::live(uint32_t(rva)); }
+// hook_address() at the running build's address of rva; false when it wasn't found.
+bool hook_rva(uintptr_t rva, void* detour, void** original) {
+    const uintptr_t at = live(rva);
+    return at && hook_address(at, detour, original);
 }
 uintptr_t g_ret_door_liquid = kRetDoorLiquid, g_ret_door_gas = kRetDoorGas, g_ret_hole_liquid = kRetHoleLiquid,
           g_ret_hole_gas = kRetHoleGas;
@@ -2314,20 +2310,7 @@ void __fastcall end_detour(void* w, void* a2, void* a3, void* a4, void* a5, void
 
 bool checks_pass(const Check* list, size_t n, const char* what) {
     for (size_t i = 0; i < n; ++i) {
-        const uint8_t* want = list[i].b;
-        uintptr_t at = list[i].rva;
-        if (g_server) {
-            const ServerCheck* s = nullptr;
-            for (const ServerCheck& c : kServerChecks)
-                if (c.client == list[i].rva && c.len == list[i].len) s = &c;
-            if (!s) {
-                swlog("code at rva %llx has no server counterpart: %s", static_cast<unsigned long long>(list[i].rva), what);
-                return false;
-            }
-            want = s->b, at = rva_here(list[i].rva);
-            if (!at) return false;
-        }
-        if (memcmp(reinterpret_cast<const void*>(g_base + at), want, list[i].len) != 0) {
+        if (!addr_find::same(uint32_t(list[i].rva), list[i].b, list[i].len)) {
             swlog("code at rva %llx doesn't match: %s", static_cast<unsigned long long>(list[i].rva), what);
             return false;
         }
@@ -2352,34 +2335,34 @@ bool install_hook() {
             g_end_hook = checks_pass(kEndChecks, "no end-of-tick hook: fill budgets restart by a 50 ms timer, air "
                                                  "returns run after the hole pass");
     }
-    if (!hook_address(live(kMoveRva), reinterpret_cast<void*>(&move_detour), reinterpret_cast<void**>(&g_move))) {
+    if (!hook_rva(kMoveRva, reinterpret_cast<void*>(&move_detour), reinterpret_cast<void**>(&g_move))) {
         g_ready = false;
         mod_status("Off: couldn't hook the game's flooding code (see real_flooding.log)");
         swlog("hook at rva %llx failed", static_cast<unsigned long long>(kMoveRva));
         return false;
     }
     if (g_holes && g_mouths &&
-        !hook_address(live(kGroupRva), reinterpret_cast<void*>(&group_detour), reinterpret_cast<void**>(&g_group))) {
+        !hook_rva(kGroupRva, reinterpret_cast<void*>(&group_detour), reinterpret_cast<void**>(&g_group))) {
         g_mouths = false, g_spray = false;
         swlog("hook at rva %llx failed: no hole mouths or leak spray, the speeds carry on",
               static_cast<unsigned long long>(kGroupRva));
     }
     if (g_end_hook &&
-        !hook_address(live(kEndRva), reinterpret_cast<void*>(&end_detour), reinterpret_cast<void**>(&g_end))) {
+        !hook_rva(kEndRva, reinterpret_cast<void*>(&end_detour), reinterpret_cast<void**>(&g_end))) {
         g_end_hook = false;
         g_dry = false;
         swlog("hook at rva %llx failed: fill budgets restart by a 50 ms timer, air returns run after the hole pass, "
               "no dry decks", static_cast<unsigned long long>(kEndRva));
     }
     if (((g_air_back && !g_end_hook) || g_spray) &&
-        !hook_address(live(kBodyRva), reinterpret_cast<void*>(&body_detour), reinterpret_cast<void**>(&g_body))) {
+        !hook_rva(kBodyRva, reinterpret_cast<void*>(&body_detour), reinterpret_cast<void**>(&g_body))) {
         if (!g_end_hook) g_air_back = false;
         g_spray = false;
         swlog("hook at rva %llx failed: no leak spray%s, the speeds carry on", static_cast<unsigned long long>(kBodyRva),
               g_end_hook ? "" : " or air returns");
     }
-    if (g_spray && !hook_address(live(kMgrTickRva), reinterpret_cast<void*>(&mgr_tick_detour),
-                                 reinterpret_cast<void**>(&g_mgr_tick))) {
+    if (g_spray && !hook_rva(kMgrTickRva, reinterpret_cast<void*>(&mgr_tick_detour),
+                             reinterpret_cast<void**>(&g_mgr_tick))) {
         g_spray = false;
         swlog("hook at rva %llx failed: no leak spray, flooding carries on",
               static_cast<unsigned long long>(kMgrTickRva));
@@ -2408,21 +2391,26 @@ bool setup() {
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
     g_qpf = f.QuadPart > 0 ? f.QuadPart : 1;
-    swlog("game build %08x (made on %08x)", game_build(), kMadeOnBuild);
+    const int missing = addr_find::init(game_addrs::kRecipes, game_addrs::kChecks,
+                                        [](const char* name) { swlog("not found on this build: %s", name); });
+    swlog("game build %08x; addresses found at run time (reference build %08x), %d of %zu not found", game_build(),
+          game_addrs::kRefBuild, missing, std::size(game_addrs::kRecipes));
     if (dedicated_server()) {
-        if (game_build() != kServerBuild) {
-            swlog("dedicated server build %08x: this version knows only server build %08x: off", game_build(), kServerBuild);
-            return mod_status("Off: this dedicated server's game version isn't the one Real Flooding was made for"), true;
-        }
         g_server = true;
-        g_ret_door_liquid = rva_here(kRetDoorLiquid), g_ret_door_gas = rva_here(kRetDoorGas);
-        g_ret_hole_liquid = rva_here(kRetHoleLiquid), g_ret_hole_gas = rva_here(kRetHoleGas);
-        swlog("dedicated server: using the server addresses (%zu), no leak spray", std::size(kServerRvas));
+        swlog("dedicated server: no leak spray");
     }
-    const char* off = "Off: this game version's flooding code isn't the one Real Flooding 0.7 was made for (see real_flooding.log)";
+    g_ret_door_liquid = rva_here(kRetDoorLiquid), g_ret_door_gas = rva_here(kRetDoorGas);
+    g_ret_hole_liquid = rva_here(kRetHoleLiquid), g_ret_hole_gas = rva_here(kRetHoleGas);
+    const char* off = "Off: this game version's flooding code isn't the one Real Flooding 0.8 was made for (see real_flooding.log)";
     if (!checks_pass(kChecks, "off")) return mod_status("%s", off), true;
+    // The transfer, its band function and the four calls' return addresses: not all covered by a byte check.
+    for (uintptr_t rva : {kMoveRva, kBandRva, kRetDoorLiquid, kRetDoorGas, kRetHoleLiquid, kRetHoleGas})
+        if (!rva_here(rva)) {
+            swlog("code at rva %llx wasn't found on this build: off", static_cast<unsigned long long>(rva));
+            return mod_status("%s", off), true;
+        }
     for (const FloatCheck& c : kFloats)
-        if (*reinterpret_cast<const float*>(live(c.rva)) != c.v) {
+        if (!live(c.rva) || *reinterpret_cast<const float*>(live(c.rva)) != c.v) {
             swlog("constant at rva %llx isn't %g: off", static_cast<unsigned long long>(c.rva), double(c.v));
             return mod_status("%s", off), true;
         }
@@ -2438,9 +2426,14 @@ bool setup() {
         } else if (v == L"pre_space_dlc") {
             bool ok = checks_pass(kPreChecks, "pre_space_dlc can't run on this game version, using balanced");
             constexpr uintptr_t kLevelSpanRva = 0xc7c3e4;   // 0.01
-            if (ok && *reinterpret_cast<const float*>(live(kLevelSpanRva)) != 0.01f) {
+            if (ok && (!live(kLevelSpanRva) || *reinterpret_cast<const float*>(live(kLevelSpanRva)) != 0.01f)) {
                 swlog("constant at rva %llx isn't 0.01: pre_space_dlc can't run on this game version, using balanced",
                       static_cast<unsigned long long>(kLevelSpanRva));
+                ok = false;
+            }
+            if (ok && !live(kStateRva)) {
+                swlog("code at rva %llx wasn't found on this build: pre_space_dlc can't run on this game version, "
+                      "using balanced", static_cast<unsigned long long>(kStateRva));
                 ok = false;
             }
             if (ok) g_preset = "pre_space_dlc", g_pre = true, g_min_fill_s = 0.f;
@@ -2462,7 +2455,7 @@ bool setup() {
     setting_flag(L"door_sill", g_door_sill);
     if (g_door_sill && !checks_pass(kDoorEdgeChecks, "door_sill off, doors keep the game's edges")) g_door_sill = false;
     for (const DoubleCheck& c : kDoorEdgeDoubles)
-        if (g_door_sill && *reinterpret_cast<const double*>(live(c.rva)) != c.v) {
+        if (g_door_sill && (!live(c.rva) || *reinterpret_cast<const double*>(live(c.rva)) != c.v)) {
             swlog("constant at rva %llx isn't %g: door_sill off, doors keep the game's edges",
                   static_cast<unsigned long long>(c.rva), c.v);
             g_door_sill = false;
@@ -2486,6 +2479,10 @@ bool setup() {
     if (spray && !(g_mouths && g_map)) spray = false, swlog("leak spray needs the hole mouths and the room map: off");
     if (spray && g_server) spray = false, swlog("leak spray: not on a dedicated server (nothing to draw it): off");
     if (spray && !checks_pass(kSprayChecks, "leak spray off")) spray = false;
+    if (spray && !(live(kEmitCreateRva) && live(kEmitReleaseRva) && live(kEmitSpawnRva))) {
+        spray = false;
+        swlog("the game's particle functions weren't found on this build: leak spray off");
+    }
     g_emit_create = reinterpret_cast<EmitCreateFn>(live(kEmitCreateRva));
     g_emit_release = reinterpret_cast<EmitReleaseFn>(live(kEmitReleaseRva));
     g_emit_spawn = reinterpret_cast<EmitSpawnFn>(live(kEmitSpawnRva));

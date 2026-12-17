@@ -132,14 +132,17 @@ Restart the game after changing them.
 
 ## Game updates
 
-Made for Stormworks v1.15.33 (build PE `0x6b21ad68`; dedicated server build `0x6b21adec`). Real Flooding 0.7.4 is for
-v1.15.32, 0.7.2 for v1.15.29, 0.7.1 for v1.15.28 and 0.5
-and older for earlier game versions. At start the mod checks the game code it relies on and switches itself off if
-that code has changed. The SWML window then shows it as off, and its log says why.
+Made on Stormworks v1.15.33 (build PE `0x6b21ad68`; dedicated server build `0x6b21adec`). Since 0.8.0 the mod finds
+the game addresses it uses at run time, so it keeps working after a game update unless the code it relies on
+changed; this works on the dedicated server too. Real Flooding 0.7.4 is for v1.15.32, 0.7.2 for v1.15.29, 0.7.1 for
+v1.15.28 and 0.5 and older for earlier game versions. At start the mod checks the game code it relies on and
+switches itself off if that code has changed. The SWML window then shows it as off, and its log says why.
 
 ## Building from source
 
 - `src/flooding.cpp`: the mod (C++, built against the [SWML](https://github.com/kiVts/swml) SDK 4.9.1 or later).
+- `src/game_addrs.h` and `src/addr_find.h`: how the mod finds each game address on the running build (generated;
+  don't edit `game_addrs.h` by hand).
 - `docs/vanilla-1.15.28-flooding.md`: how the game floods rooms since v1.15.28.
 - `build.bat`: set `SWML_SDK_DIR` to the SDK folder and `VCVARS` to your `vcvars64.bat`; needs CMake and Ninja.
 - `tools/package.py`: builds the release zip in `dist/` (`--install` also installs it locally).
