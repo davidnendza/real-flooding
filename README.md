@@ -138,6 +138,9 @@ changed; this works on the dedicated server too. Real Flooding 0.7.4 is for v1.1
 v1.15.28 and 0.5 and older for earlier game versions. At start the mod checks the game code it relies on and
 switches itself off if that code has changed. The SWML window then shows it as off, and its log says why.
 
+0.8.1: the mod no longer asks Windows for the game's module handle (GetModuleHandle) when it starts its address
+search; it uses the SWML SDK's game_base() instead, which SWML's publishing checks require. Nothing else changed.
+
 ## Building from source
 
 - `src/flooding.cpp`: the mod (C++, built against the [SWML](https://github.com/kiVts/swml) SDK 4.9.1 or later).
